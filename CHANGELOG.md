@@ -4,11 +4,15 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.1.1]
+## [0.2.0]
 
-### Changed
+### Security
 
-- `axt-protocol` no longer depends on `chacha20poly1305` and `hkdf`.
+- `axt-protocol` requires curve25519-dalek 5.1.0, which fixes RUSTSEC-2026-0620 in the AVX-512 backend ([axtrs-16](https://github.com/paxel/axt-rust/issues/17)).
+
+### Internal
+- curve25519-dalek 5.0.0 → 5.1.0, sha2 0.11.1 → 0.11.2, jiff 1.0.2 → 1.0.3, and the fuzz crate's lockfile likewise ([axtrs-16](https://github.com/paxel/axt-rust/issues/17)).
+- Workflow actions: setup-uv v10.3.3 → v10.4.0, codeql-action v4.39.3 → v4.39.5, scorecard-action v2.5.0 → v2.6.0 ([axtrs-16](https://github.com/paxel/axt-rust/issues/17)).
 
 ---
 

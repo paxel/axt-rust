@@ -2,6 +2,12 @@
 
 The changes of earlier versions of `axt-protocol`.
 
+## [0.1.1] - 2026-11-25
+
+### Changed
+
+- `axt-protocol` no longer depends on `chacha20poly1305` and `hkdf`.
+
 ## [0.1.0] - 2026-11-25
 
 ### Added
