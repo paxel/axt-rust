@@ -53,6 +53,13 @@ impl Role {
     }
 }
 
+/// The header of a frame (section 4.4): its type, and the length of its payload as an
+/// unsigned integer of 4 bytes in big-endian order. The payload follows it.
+pub(crate) const fn header(kind: u8, length: u32) -> [u8; HEADER_LENGTH] {
+    let [a, b, c, d] = length.to_be_bytes();
+    [kind, a, b, c, d]
+}
+
 /// The bytes the `HELLO` of an end in `role` signs: the prefix, the role and the SHA-256
 /// of the server's certificate.
 fn hello_signed_bytes(role: Role, certificate_sha256: &[u8; 32]) -> Vec<u8> {
@@ -68,8 +75,7 @@ pub(crate) fn hello_frame(
 ) -> Vec<u8> {
     let signature = ed25519::sign(seed, &hello_signed_bytes(role, certificate_sha256));
     let mut frame = Vec::with_capacity(HEADER_LENGTH.saturating_add(HELLO_LENGTH));
-    frame.push(HELLO);
-    frame.extend_from_slice(&[0, 0, 0, 96]);
+    frame.extend_from_slice(&header(HELLO, 96));
     frame.extend_from_slice(&ed25519::public_key_of(seed));
     frame.extend_from_slice(&signature);
     frame
@@ -353,8 +359,7 @@ mod tests {
     }
 
     fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
-        let mut frame = vec![kind];
-        frame.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
+        let mut frame = header(kind, u32::try_from(payload.len()).unwrap()).to_vec();
         frame.extend_from_slice(payload);
         frame
     }
@@ -492,9 +497,9 @@ mod tests {
         let mut session = server();
         session.receive(&cat_hello());
         let length = MAX_MESSAGE_BYTES + 1;
-        let mut header = vec![MESSAGE];
-        header.extend_from_slice(&u32::try_from(length).unwrap().to_be_bytes());
-        assert!(session.receive(&header).is_empty());
+        let start = header(MESSAGE, u32::try_from(length).unwrap());
+        assert_eq!(start, [2, 1, 0, 0, 1]);
+        assert!(session.receive(&start).is_empty());
         let chunk = vec![7u8; 1 << 20];
         let mut hash = Sha256::new();
         let mut left = length;
