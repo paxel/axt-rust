@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use axt_protocol::{
-    AxtNode, ChangeKind, EncryptionSeed, Error, NodeConfig, Outcome, OutgoingRecord, RecordPolicy,
-    RecordResult, SigningSeed, Store, TypeDescription, Value, new_record_id,
+    AxtNode, EncryptionSeed, Error, NodeConfig, Outcome, OutgoingRecord, RecordChangeKind,
+    RecordPolicy, RecordResult, SigningSeed, Store, TypeDescription, Value, new_record_id,
 };
 
 /// The error of the app's store.
@@ -159,7 +159,7 @@ fn an_app_writes_a_file_that_another_app_applies_in_its_own_transaction() {
             true,
             |store, change| {
                 assert_eq!(change.outcome, Outcome::Applied);
-                assert_eq!(change.kind, ChangeKind::Changed);
+                assert_eq!(change.kind, RecordChangeKind::Changed);
                 assert_eq!(change.value.as_ref(), Some(&value));
                 store
                     .write(&format!("memo/{}", change.id), b"vet at 10")

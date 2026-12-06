@@ -93,17 +93,17 @@ pub struct RecordChange {
     /// The record's type, or `None` for a tombstone of a record never seen.
     pub type_name: Option<String>,
     /// The record as the app now holds it, merged with its user's changes; `None` when
-    /// [`RecordChange::kind`] is [`ChangeKind::Deleted`] or [`ChangeKind::Withdrawn`].
+    /// [`RecordChange::kind`] is [`RecordChangeKind::Deleted`] or [`RecordChangeKind::Withdrawn`].
     pub value: Option<Value>,
     /// [`Outcome::Applied`], [`Outcome::Merged`] or [`Outcome::Withdrawn`].
     pub outcome: Outcome,
     /// What happened to the record.
-    pub kind: ChangeKind,
+    pub kind: RecordChangeKind,
 }
 
 /// What happened to a received record, as [`RecordChange::kind`] gives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ChangeKind {
+pub enum RecordChangeKind {
     /// The record is there, new or with a changed value.
     Changed,
     /// The sender deleted the record.
@@ -497,11 +497,11 @@ impl<S: Store> AxtNode<S> {
                             value: applied.value.clone(),
                             outcome: applied.outcome,
                             kind: if applied.outcome == Outcome::Withdrawn {
-                                ChangeKind::Withdrawn
+                                RecordChangeKind::Withdrawn
                             } else if applied.value.is_some() {
-                                ChangeKind::Changed
+                                RecordChangeKind::Changed
                             } else {
-                                ChangeKind::Deleted
+                                RecordChangeKind::Deleted
                             },
                         },
                     )?;
@@ -1802,7 +1802,7 @@ pub(crate) mod tests {
     }
 
     /// The kinds of the changes that applying `file` reports.
-    fn kinds(node: &mut AxtNode<MemoryStore>, file: &[u8], held: &Held) -> Vec<ChangeKind> {
+    fn kinds(node: &mut AxtNode<MemoryStore>, file: &[u8], held: &Held) -> Vec<RecordChangeKind> {
         let preview = node.inspect(file).unwrap();
         let mut kinds = Vec::new();
         node.apply(
@@ -1841,7 +1841,7 @@ pub(crate) mod tests {
         ]);
         assert_eq!(
             kinds(&mut reader, &file, &held),
-            [ChangeKind::Changed, ChangeKind::Changed]
+            [RecordChangeKind::Changed, RecordChangeKind::Changed]
         );
         let file = write(vec![
             OutgoingRecord::new(&kept, &memo, memo_value("vet at 10", "")),
@@ -1849,11 +1849,14 @@ pub(crate) mod tests {
         ]);
         assert_eq!(
             kinds(&mut reader, &file, &held),
-            [ChangeKind::Changed, ChangeKind::Deleted]
+            [RecordChangeKind::Changed, RecordChangeKind::Deleted]
         );
         assert_eq!(held.borrow()[&gone], None);
         let file = write(vec![]);
-        assert_eq!(kinds(&mut reader, &file, &held), [ChangeKind::Withdrawn]);
+        assert_eq!(
+            kinds(&mut reader, &file, &held),
+            [RecordChangeKind::Withdrawn]
+        );
         assert_eq!(held.borrow()[&kept], None);
     }
 
