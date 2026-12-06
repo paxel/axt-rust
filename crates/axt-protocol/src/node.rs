@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 
+mod join;
 mod live;
 mod set;
 
@@ -584,15 +585,18 @@ impl<S: Store> AxtNode<S> {
     /// `RECORD_ID_INVALID` for an id that is no UUID, `VALUE_INVALID` for a value that is
     /// no datum of its type or, for a record whose changes the library stamped, another
     /// kind or value than its state holds, `MANIFEST_INVALID` for a manifest content that
-    /// is no `axt.Manifest`, `VERSION_INVALID` when no state stamp is left, and
-    /// [`Error::Store`] when the store fails, holds no AXT state the library can read, or
-    /// the system gives no random bytes; the transaction is then rolled back.
+    /// is no `axt.Manifest`, `VERSION_INVALID` when no state stamp is left,
+    /// `NOT_ACCEPTED` while a `DEVICE_JOIN` of the app's key is not completed (see
+    /// [`AxtNode::connect_join`]), and [`Error::Store`] when the store fails, holds no
+    /// AXT state the library can read, or the system gives no random bytes; the
+    /// transaction is then rolled back.
     pub fn write_file(
         &mut self,
         shared: &[OutgoingRecord<'_>],
         receiver: Option<&[u8; 32]>,
         own_user: bool,
     ) -> Result<Vec<u8>, Error> {
+        self.unfinished_join(None)?;
         let Self {
             store,
             signing_seed,

@@ -593,3 +593,149 @@ fn the_devices_of_a_set_keep_the_same_records_over_a_live_connection() {
         assert!(b_got.lock().unwrap().is_empty());
     }
 }
+
+/// Times with a short wait for the `MANIFEST`, which a join's answer must not run into.
+const JOIN_TIMING: Timing = Timing {
+    manifest: Duration::from_secs(2),
+    ..FAST
+};
+
+/// A device of the set of "node a" with nothing of a set yet.
+fn device(name: &str) -> Node {
+    Arc::new(Mutex::new(open(
+        name,
+        manifest("Notes", &["org.example.Memo"]),
+        vec![memo()],
+    )))
+}
+
+/// "node b" connects to the join code of "node a"; gives both ends once A's user is asked.
+fn join_request(
+    a: &Node,
+    b: &Node,
+    a_got: &Got,
+    b_got: &Got,
+) -> (Connection<MemoryStore>, Connection<MemoryStore>) {
+    let listener = AxtNode::listen_join_with(a, "127.0.0.1:0", JOIN_TIMING).unwrap();
+    let code = crate::QrPayload::parse(listener.join_code().unwrap()).unwrap();
+    assert!(code.join);
+    let to_a = AxtNode::connect_join_with(b, &code, callbacks(b_got), JOIN_TIMING).unwrap();
+    let from_b = listener.accept(callbacks(a_got)).unwrap();
+    let b_key = TestKey::named("node b").public;
+    let (key, fingerprint) = wait_for(&from_b, |e| match e {
+        ConnectionEvent::JoinRequest {
+            key,
+            short_fingerprint,
+        } => Some((*key, short_fingerprint.clone())),
+        ConnectionEvent::KeyUnknown { .. } | ConnectionEvent::Failed { .. } => {
+            panic!("{e:?}")
+        }
+        _ => None,
+    });
+    assert_eq!(key, b_key);
+    assert_eq!(fingerprint, crate::signing::short_fingerprint(&b_key));
+    (to_a, from_b)
+}
+
+#[test]
+fn a_device_adds_a_new_device_and_both_exchange_a_record() {
+    use crate::device_sets::fixtures::{device_add, device_remove};
+    let (a, b) = (device("node a"), device("node b"));
+    let (key_a, key_b, key_c) = (
+        TestKey::named("node a"),
+        TestKey::named("node b"),
+        TestKey::named("node c"),
+    );
+    // A added C once and removed it: the new device takes that history too.
+    a.lock()
+        .unwrap()
+        .live_chain(&device_add(&key_a, &key_c))
+        .unwrap();
+    a.lock()
+        .unwrap()
+        .live_chain(&device_remove(&key_a, &key_c))
+        .unwrap();
+    let (a_got, b_got) = (Got::default(), Got::default());
+    let (to_a, from_b) = join_request(&a, &b, &a_got, &b_got);
+
+    // The user takes longer than the wait for the MANIFEST, which does not run meanwhile.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(!to_a.is_closed() && !from_b.is_closed());
+    from_b.accept_join().unwrap();
+    assert!(from_b.accept_join().is_err());
+    wait_for(&to_a, |e| match e {
+        ConnectionEvent::Joined => Some(()),
+        ConnectionEvent::Rejected { .. } | ConnectionEvent::Failed { .. } => panic!("{e:?}"),
+        _ => None,
+    });
+
+    // Both are devices of one set now, with the same chain, and neither is the other's
+    // sender.
+    let chain = crate::node::own_chain(a.lock().unwrap().store()).unwrap();
+    assert_eq!(chain.len(), 3);
+    assert_eq!(
+        chain[..2],
+        [device_add(&key_a, &key_c), device_remove(&key_a, &key_c)]
+    );
+    assert_eq!(
+        crate::node::own_chain(b.lock().unwrap().store()).unwrap(),
+        chain
+    );
+    for (node, other) in [(&a, &key_b), (&b, &key_a)] {
+        let node = node.lock().unwrap();
+        assert!(node.is_sibling(&other.public).unwrap());
+        assert!(!node.is_sibling(&key_c.public).unwrap());
+        assert!(!node.store().data.keys().any(|k| k.starts_with("sender/")));
+    }
+
+    // A record created on A arrives on B, and B's change arrives on A, past the wait
+    // for the MANIFEST.
+    a.lock()
+        .unwrap()
+        .create(ID, &memo(), &memo_value("milk", "two"))
+        .unwrap();
+    let created = next_change(&b_got);
+    assert_eq!(created.id, ID);
+    assert_eq!(created.value, Some(memo_value("milk", "two")));
+    std::thread::sleep(Duration::from_millis(2500));
+    b.lock()
+        .unwrap()
+        .change(ID, &memo_value("milk", "three"))
+        .unwrap();
+    let changed = next_change(&a_got);
+    assert_eq!(changed.value, Some(memo_value("milk", "three")));
+    assert!(!to_a.is_closed() && !from_b.is_closed());
+    to_a.close();
+    closed(&to_a);
+    closed(&from_b);
+}
+
+#[test]
+fn a_declined_join_is_rejected_and_binds_the_new_key() {
+    let (a, b) = (device("node a"), device("node b"));
+    let (a_got, b_got) = (Got::default(), Got::default());
+    let (to_a, from_b) = join_request(&a, &b, &a_got, &b_got);
+    from_b.reject_join().unwrap();
+    let code = wait_for(&to_a, |e| match e {
+        ConnectionEvent::Rejected { code } => Some(*code),
+        ConnectionEvent::Joined => panic!("{e:?}"),
+        _ => None,
+    });
+    assert_eq!(code, crate::ErrorCode::DeviceRejected);
+    closed(&to_a);
+    closed(&from_b);
+    let key_b = TestKey::named("node b").public;
+    assert!(!a.lock().unwrap().is_sibling(&key_b).unwrap());
+    assert!(
+        crate::node::own_chain(a.lock().unwrap().store())
+            .unwrap()
+            .is_empty()
+    );
+    // The key that sent the DEVICE_JOIN sends nothing else until the app takes a new one.
+    let written = b.lock().unwrap().write_file(&[], None, true);
+    assert_eq!(
+        written.unwrap_err().code(),
+        Some(crate::ErrorCode::NotAccepted)
+    );
+    assert!(AxtNode::listen_with(&b, "127.0.0.1:0", FAST).is_err());
+}

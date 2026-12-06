@@ -16,6 +16,15 @@
 //! [`AxtNode::delete`] or [`AxtNode::undelete`] reports goes to every device of the set
 //! with an open connection, and to the others when they next connect.
 //!
+//! A new device joins the set of a device of its owner in a connection that a join code
+//! opened (`spec/transports.md`, section 4.7): the member listens with
+//! [`AxtNode::listen_join`] and shows [`Listener::join_code`], the new device connects
+//! with [`AxtNode::connect_join`] and the scanned code. The member's user answers
+//! [`ConnectionEvent::JoinRequest`] with [`Connection::accept_join`] or
+//! [`Connection::reject_join`]; the new device reports [`ConnectionEvent::Joined`] or
+//! [`ConnectionEvent::Rejected`]. After the join the connection goes on as one between
+//! two devices of the set.
+//!
 //! The thread locks the node while it processes a message of the other app, and runs
 //! the app's [`Callbacks`] then, inside the transaction of the store; the node is never
 //! locked while the thread waits for the network. A method of a connection that needs
@@ -32,17 +41,18 @@ use std::time::{Duration, Instant};
 use rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection};
 use sha2::{Digest, Sha256};
 
-use crate::device_sets::{Key, KeyState};
+use crate::device_sets::{JoinAction, Key, KeyState};
 use crate::envelope::{self, Kind};
-use crate::error::Error;
+use crate::error::{Error, ErrorCode};
 use crate::limits::{
     PROTOCOL_MANIFEST_WAIT, TRANSPORTS_IDLE_WAIT, TRANSPORTS_OPEN_WAIT, TRANSPORTS_PING_INTERVAL,
 };
 use crate::live_session::LiveApp;
 use crate::local::{self, Role, Session};
-use crate::node::{AxtNode, OutgoingRecord, RecordChange, Store, new_record_id};
+use crate::node::{AxtNode, OutgoingRecord, RecordChange, Store, new_record_id, own_chain};
+use crate::qr::{QrLocal, QrPayload};
 use crate::records::Outcome;
-use crate::signing::short_fingerprint;
+use crate::signing::{short_fingerprint, verify_live_message};
 use crate::tls;
 use crate::type_description::TypeDescription;
 use crate::value::Value;
@@ -131,8 +141,40 @@ pub enum ConnectionEvent {
         /// The failure.
         message: String,
     },
+    /// A new device asks to join the app's set, in a connection that the app's join code
+    /// opened: its user compares the short fingerprint with the one the new device shows
+    /// and answers with [`Connection::accept_join`] or [`Connection::reject_join`]
+    /// (`spec/keys.md`, section 5.2).
+    JoinRequest {
+        /// The new device's key.
+        key: [u8; 32],
+        /// Its short fingerprint.
+        short_fingerprint: String,
+    },
+    /// The app took the chain of the member it joined: it is a device of that set now,
+    /// and the connection goes on as one between two devices of the set.
+    Joined,
+    /// The app did not join: `DEVICE_REJECTED` when the member rejected the join or its
+    /// user declined it, `JOIN_INVALID` when the member's chain did not add the app, which
+    /// took nothing of it. The connection closes.
+    Rejected {
+        /// Why.
+        code: ErrorCode,
+    },
     /// The connection has ended; no event follows.
     Closed,
+}
+
+/// The join code a [`Listener`] shows, as its connections see it.
+#[derive(Debug, Default)]
+struct JoinCode {
+    /// Whether the code is still shown.
+    shown: bool,
+    /// The key of the first `DEVICE_JOIN` the code was asked about; the code adds no
+    /// other device.
+    first: Option<Key>,
+    /// Whether the user declined that device.
+    declined: bool,
 }
 
 /// The times of a connection: those of the specification, shorter in tests.
@@ -165,6 +207,17 @@ pub struct Listener<S: Store> {
     tls: Arc<ServerConfig>,
     certificate: [u8; 32],
     timing: Timing,
+    /// The text of the join code it shows, and the code's state.
+    join: Option<(String, Arc<Mutex<JoinCode>>)>,
+}
+
+impl<S: Store> Drop for Listener<S> {
+    /// The join code is no longer shown: a `DEVICE_JOIN` that comes now is ignored.
+    fn drop(&mut self) {
+        if let Some((_, code)) = &self.join {
+            lock(code).shown = false;
+        }
+    }
 }
 
 impl<S: Store> std::fmt::Debug for Listener<S> {
@@ -183,6 +236,12 @@ impl<S: Store + Send + 'static> Listener<S> {
         self.tcp.local_addr()
     }
 
+    /// The text of the join code of [`AxtNode::listen_join`], for the app to show while
+    /// its user adds a device; `None` for a listener of [`AxtNode::listen`].
+    pub fn join_code(&self) -> Option<&str> {
+        self.join.as_ref().map(|(text, _)| text.as_str())
+    }
+
     /// Waits for the next client and gives its connection, whose records go to
     /// `callbacks`. The TLS handshake and the `HELLO` follow on the connection's thread.
     ///
@@ -195,6 +254,7 @@ impl<S: Store + Send + 'static> Listener<S> {
             tcp,
             config: Arc::clone(&self.tls),
             certificate: self.certificate,
+            join: self.join.as_ref().map(|(_, code)| Arc::clone(code)),
         };
         Ok(Connection::start(
             Arc::clone(&self.node),
@@ -222,6 +282,7 @@ impl<S: Store + Send + 'static> AxtNode<S> {
         address: impl ToSocketAddrs,
         timing: Timing,
     ) -> io::Result<Listener<S>> {
+        lock(node).unfinished_join(None).map_err(io::Error::other)?;
         let (tls, certificate) = tls::server_config()?;
         Ok(Listener {
             node: Arc::clone(node),
@@ -229,7 +290,59 @@ impl<S: Store + Send + 'static> AxtNode<S> {
             tls,
             certificate,
             timing,
+            join: None,
         })
+    }
+
+    /// Listens on `address` as [`AxtNode::listen`] does, and shows a join code for it:
+    /// [`Listener::join_code`] gives its text, with the app's key and the address and port
+    /// it listens on (`spec/transports.md`, sections 3.1 and 4.7). A client of it is a
+    /// new device that asks to join the app's set: [`ConnectionEvent::JoinRequest`] asks
+    /// the app's user, and nothing else of the client is processed before the answer. The
+    /// code adds one device, and is shown until the listener is dropped.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`AxtNode::listen`]; `InvalidInput` for an address that is no single
+    /// address of the device, such as `0.0.0.0`, which the code cannot show.
+    pub fn listen_join(
+        node: &Arc<Mutex<Self>>,
+        address: impl ToSocketAddrs,
+    ) -> io::Result<Listener<S>> {
+        Self::listen_join_with(node, address, Timing::SPEC)
+    }
+
+    /// [`AxtNode::listen_join`] with the times `timing`.
+    pub(crate) fn listen_join_with(
+        node: &Arc<Mutex<Self>>,
+        address: impl ToSocketAddrs,
+        timing: Timing,
+    ) -> io::Result<Listener<S>> {
+        let mut listener = Self::listen_with(node, address, timing)?;
+        let at = listener.local_addr()?;
+        if at.ip().is_unspecified() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a join code shows the address it listens on, not an unspecified one",
+            ));
+        }
+        let code = QrPayload {
+            signing_key: lock(node).public_key(),
+            encryption_key: None,
+            local: Some(QrLocal {
+                addresses: vec![at.ip()],
+                port: at.port(),
+            }),
+            relay: None,
+            join: true,
+        };
+        let text = code.to_text().map_err(io::Error::other)?;
+        let shown = JoinCode {
+            shown: true,
+            ..JoinCode::default()
+        };
+        listener.join = Some((text, Arc::new(Mutex::new(shown))));
+        Ok(listener)
     }
 
     /// Connects to another app on the local network: it tries `addresses` in their
@@ -261,10 +374,74 @@ impl<S: Store + Send + 'static> AxtNode<S> {
         callbacks: Callbacks<S>,
         timing: Timing,
     ) -> io::Result<Connection<S>> {
+        lock(node).unfinished_join(None).map_err(io::Error::other)?;
         let start = Start::Client {
             addresses: addresses.to_vec(),
             config: tls::client_config()?,
             expected: expected_key,
+            join: false,
+        };
+        Ok(Connection::start(
+            Arc::clone(node),
+            start,
+            callbacks,
+            timing,
+        ))
+    }
+}
+
+impl<S: Store + Send + 'static> AxtNode<S> {
+    /// Joins the set of the device that shows the join code `code`, which the app's user
+    /// scanned after asking the app to join (`spec/transports.md`, section 4.7): it
+    /// connects to the code's addresses, closes unless the other end's `HELLO` carries
+    /// the code's key, and sends its `DEVICE_JOIN`. [`ConnectionEvent::Joined`] or
+    /// [`ConnectionEvent::Rejected`] tells the answer; after the first the connection
+    /// goes on as one between two devices of the set.
+    ///
+    /// A sent `DEVICE_JOIN` binds the app's key: that member may add it at any time. An
+    /// app whose user no longer wants a join that was not completed opens its node with
+    /// a new signing key; until then the library refuses to send anything else with
+    /// this key (`spec/keys.md`, section 5.2).
+    ///
+    /// An app connects only to a join code its user scanned to join; a join code
+    /// scanned otherwise leads to no connection, and its key is not another app's
+    /// (`spec/transports.md`, section 3.3).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for a code that is no join code; an error of the kind `Other`
+    /// holding `NOT_ACCEPTED` when the app's set has or had another device, or its key
+    /// sent a `DEVICE_JOIN` to another member; the errors of [`AxtNode::connect`].
+    pub fn connect_join(
+        node: &Arc<Mutex<Self>>,
+        code: &QrPayload,
+        callbacks: Callbacks<S>,
+    ) -> io::Result<Connection<S>> {
+        Self::connect_join_with(node, code, callbacks, Timing::SPEC)
+    }
+
+    /// [`AxtNode::connect_join`] with the times `timing`.
+    pub(crate) fn connect_join_with(
+        node: &Arc<Mutex<Self>>,
+        code: &QrPayload,
+        callbacks: Callbacks<S>,
+        timing: Timing,
+    ) -> io::Result<Connection<S>> {
+        let local = code.local.as_ref().filter(|_| code.join).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "the code is no join code")
+        })?;
+        lock(node)
+            .may_join(&code.signing_key)
+            .map_err(io::Error::other)?;
+        let start = Start::Client {
+            addresses: local
+                .addresses
+                .iter()
+                .map(|ip| SocketAddr::new(*ip, local.port))
+                .collect(),
+            config: tls::client_config()?,
+            expected: Some(code.signing_key),
+            join: true,
         };
         Ok(Connection::start(
             Arc::clone(node),
@@ -282,12 +459,36 @@ enum Start {
         tcp: TcpStream,
         config: Arc<ServerConfig>,
         certificate: [u8; 32],
+        /// The join code of the listener that took it.
+        join: Option<Arc<Mutex<JoinCode>>>,
     },
     /// As the client, trying the addresses in order.
     Client {
         addresses: Vec<SocketAddr>,
         config: Arc<ClientConfig>,
         expected: Option<Key>,
+        /// Whether it joins the set of the code's device.
+        join: bool,
+    },
+}
+
+/// A connection that a join code opened (`spec/transports.md`, section 4.7).
+enum Join {
+    /// The app showed the code.
+    Member {
+        code: Arc<Mutex<JoinCode>>,
+        /// The `DEVICE_JOIN` its user is asked about.
+        asked: Option<Vec<u8>>,
+        /// Whether the `DEVICE_JOIN` is answered.
+        answered: bool,
+    },
+    /// The app scanned the code to join the set of `member`.
+    Device {
+        member: Key,
+        /// The chain the member sent, kept until its `MANIFEST` ends it.
+        chain: Vec<Vec<u8>>,
+        /// Whether the member answered.
+        answered: bool,
     },
 }
 
@@ -306,6 +507,10 @@ struct Inner {
     outgoing: VecDeque<Vec<u8>>,
     /// Whether the app asked to close.
     close: bool,
+    /// Whether the user is asked about a `DEVICE_JOIN`.
+    question: bool,
+    /// The user's answer to that question.
+    join_answer: Option<bool>,
     /// Whether the connection has ended.
     ended: bool,
 }
@@ -358,6 +563,8 @@ impl<S: Store + Send + 'static> Connection<S> {
             errors_seen: 0,
             sibling: None,
             sibling_manifest: false,
+            join: None,
+            opened: Instant::now(),
         };
         thread::spawn(move || {
             runner.run(start);
@@ -491,6 +698,37 @@ impl<S: Store> Connection<S> {
         Ok(())
     }
 
+    /// The user adds the device of [`ConnectionEvent::JoinRequest`] to the app's set: the
+    /// app signs its `DEVICE_ADD` and answers with the chain of the set, and the
+    /// connection goes on as one between two devices of the set.
+    ///
+    /// # Errors
+    ///
+    /// `NOT_ACCEPTED` when no join request waits for an answer.
+    pub fn accept_join(&self) -> Result<(), Error> {
+        self.answer_join(true)
+    }
+
+    /// The user declines the device of [`ConnectionEvent::JoinRequest`]: the app answers
+    /// with `DEVICE_REJECTED` and closes the connection, and adds no device by this code.
+    ///
+    /// # Errors
+    ///
+    /// `NOT_ACCEPTED` when no join request waits for an answer.
+    pub fn reject_join(&self) -> Result<(), Error> {
+        self.answer_join(false)
+    }
+
+    fn answer_join(&self, accepted: bool) -> Result<(), Error> {
+        let mut inner = lock(&self.inner);
+        if !inner.question || inner.ended {
+            return Err(not_now("no join request waits for an answer"));
+        }
+        inner.question = false;
+        inner.join_answer = Some(accepted);
+        Ok(())
+    }
+
     /// Closes the connection: the thread sends the acknowledgements it owes, then the
     /// TLS alert `close_notify`, and ends with [`ConnectionEvent::Closed`].
     pub fn close(&self) {
@@ -608,6 +846,10 @@ struct Runner<S: Store> {
     sibling: Option<(u64, Receiver<Vec<u8>>)>,
     /// Whether that device's `MANIFEST` came.
     sibling_manifest: bool,
+    /// For a connection that a join code opened, the join.
+    join: Option<Join>,
+    /// When the time for the other app's `MANIFEST` began.
+    opened: Instant,
 }
 
 impl<S: Store> Runner<S> {
@@ -623,7 +865,13 @@ impl<S: Store> Runner<S> {
                 tcp,
                 config,
                 certificate,
+                join,
             } => {
+                self.join = join.map(|code| Join::Member {
+                    code,
+                    asked: None,
+                    answered: false,
+                });
                 let deadline = Instant::now().checked_add(self.timing.open);
                 ServerConnection::new(config)
                     .map_err(io::Error::other)
@@ -644,8 +892,16 @@ impl<S: Store> Runner<S> {
                 addresses,
                 config,
                 expected,
+                join,
             } => {
                 self.expected = expected;
+                if let (true, Some(member)) = (join, expected) {
+                    self.join = Some(Join::Device {
+                        member,
+                        chain: Vec::new(),
+                        answered: false,
+                    });
+                }
                 self.open_client(&addresses, &config, expected)
             }
         };
@@ -756,7 +1012,12 @@ impl<S: Store> Runner<S> {
 
     /// Serves an open connection until it ends.
     fn serve(&mut self, mut link: Link, peer: Key, mut session: Session, early: Vec<local::Event>) {
-        match self.begin(peer) {
+        let begun = if self.join.is_some() {
+            self.open_join(peer)
+        } else {
+            self.begin(peer, true)
+        };
+        match begun {
             Ok(true) => {}
             Ok(false) => {
                 link.close();
@@ -772,7 +1033,7 @@ impl<S: Store> Runner<S> {
         }
         let mut last_sent = Instant::now();
         let mut last_received = Instant::now();
-        let opened = Instant::now();
+        self.opened = Instant::now();
         let mut pending: VecDeque<local::Event> = early.into();
         let end = loop {
             // What the other end sent.
@@ -785,6 +1046,9 @@ impl<S: Store> Runner<S> {
                 }
             }
             if let Some(end) = ending {
+                break end;
+            }
+            if let Some(end) = self.join_answer() {
                 break end;
             }
             self.replay_held();
@@ -823,7 +1087,10 @@ impl<S: Store> Runner<S> {
                     .live
                     .as_ref()
                     .is_some_and(LiveApp::has_peer_manifest);
-            if !manifest_in && now.duration_since(opened) >= self.timing.manifest {
+            if !manifest_in
+                && !self.join_waits()
+                && now.duration_since(self.opened) >= self.timing.manifest
+            {
                 break End::Close;
             }
             match link.read() {
@@ -863,8 +1130,9 @@ impl<S: Store> Runner<S> {
     /// The beginning of an open connection with `peer`: the app of the connection,
     /// whether its key is accepted, and the app's own `MANIFEST`. `false` for the key of
     /// a removed or refused key, whose messages are rejected without a report
-    /// (`spec/keys.md`, sections 3.3 and 3.4): the connection closes.
-    fn begin(&mut self, peer: Key) -> Result<bool, Error> {
+    /// (`spec/keys.md`, sections 3.3 and 3.4): the connection closes. `announce` gives
+    /// [`ConnectionEvent::Opened`].
+    fn begin(&mut self, peer: Key, announce: bool) -> Result<bool, Error> {
         let mut node = lock(&self.node);
         if node.of_own_set(&peer)? {
             // A removed device of the set, or the app's own key, gets nothing
@@ -882,7 +1150,9 @@ impl<S: Store> Runner<S> {
             inner.accepted = true;
             drop(inner);
             drop(node);
-            self.event(ConnectionEvent::Opened { key: peer });
+            if announce {
+                self.event(ConnectionEvent::Opened { key: peer });
+            }
             return Ok(true);
         }
         let mut state = node.key_state(&peer)?;
@@ -904,7 +1174,9 @@ impl<S: Store> Runner<S> {
         inner.live = Some(live);
         drop(inner);
         drop(node);
-        self.event(ConnectionEvent::Opened { key: peer });
+        if announce {
+            self.event(ConnectionEvent::Opened { key: peer });
+        }
         Ok(true)
     }
 
@@ -926,6 +1198,9 @@ impl<S: Store> Runner<S> {
     /// Processes one message of a device of the app's own set.
     fn on_sibling_message(&mut self, message: &[u8]) -> Option<End> {
         let kind = envelope::decode_message(message).ok().map(|e| e.kind);
+        if kind == Some(Kind::DeviceJoin) {
+            return self.repeated_join(message);
+        }
         let mut node = lock(&self.node);
         let peer = lock(&self.inner).peer?;
         let result = match kind {
@@ -947,6 +1222,15 @@ impl<S: Store> Runner<S> {
 
     /// Processes one message of the other app.
     fn on_message(&mut self, message: &[u8]) -> Option<End> {
+        match &self.join {
+            Some(Join::Member {
+                answered: false, ..
+            }) => return self.on_member_join(message),
+            Some(Join::Device {
+                answered: false, ..
+            }) => return self.on_device_join(message),
+            _ => {}
+        }
         if self.sibling.is_some() {
             return self.on_sibling_message(message);
         }
@@ -1016,6 +1300,239 @@ impl<S: Store> Runner<S> {
                     app_name,
                 });
             }
+        }
+        None
+    }
+
+    /// The beginning of a connection that a join code opened, with `peer`: nothing of
+    /// the app protocol yet, and for the new device its `DEVICE_JOIN` as its first
+    /// message (`spec/transports.md`, section 4.7).
+    fn open_join(&mut self, peer: Key) -> Result<bool, Error> {
+        if let Some(Join::Device { member, .. }) = &self.join {
+            let join = lock(&self.node).device_join(member)?;
+            lock(&self.inner).outgoing.push_back(join);
+        }
+        lock(&self.inner).peer = Some(peer);
+        self.event(ConnectionEvent::Opened { key: peer });
+        Ok(true)
+    }
+
+    /// Whether the time for the other app's `MANIFEST` waits: while the member's user
+    /// decides, and for the new device until the answer (`spec/protocol.md`, section 12).
+    fn join_waits(&self) -> bool {
+        match &self.join {
+            Some(Join::Member {
+                asked, answered, ..
+            }) => asked.is_some() && !answered,
+            Some(Join::Device { answered, .. }) => !answered,
+            None => false,
+        }
+    }
+
+    /// The `DEVICE_JOIN` is answered: the time for the `MANIFEST` begins, and the
+    /// connection goes on as one between two devices of the set, with its first messages.
+    fn answered(&mut self, peer: Key) -> Option<End> {
+        if let Some(Join::Member { answered, .. } | Join::Device { answered, .. }) = &mut self.join
+        {
+            *answered = true;
+        }
+        self.opened = Instant::now();
+        match self.begin(peer, false) {
+            Ok(true) => None,
+            Ok(false) => Some(End::Close),
+            Err(e) => {
+                self.event(ConnectionEvent::Failed {
+                    message: e.to_string(),
+                });
+                Some(End::Close)
+            }
+        }
+    }
+
+    /// The member answers the `DEVICE_JOIN` `message` with `DEVICE_REJECTED`, without a
+    /// `MANIFEST`, and closes the connection once it is sent (`spec/protocol.md`, section
+    /// 8.3).
+    fn reject_join_message(&mut self, message: &[u8], peer: Key) -> Option<End> {
+        if let Some(Join::Member { answered, .. }) = &mut self.join {
+            *answered = true;
+        }
+        let mut node = lock(&self.node);
+        let error = node
+            .live_app(peer)
+            .and_then(|live| live.report(message, ErrorCode::DeviceRejected, None));
+        drop(node);
+        let mut inner = lock(&self.inner);
+        if let Ok(error) = error {
+            inner.outgoing.push_back(error);
+        }
+        inner.close = true;
+        None
+    }
+
+    /// A message of the new device before the member answered its `DEVICE_JOIN`
+    /// (`spec/keys.md`, section 5.2): a `DEVICE_JOIN` is checked and asks the user, is
+    /// answered with the chain or is rejected; nothing else is processed.
+    fn on_member_join(&mut self, message: &[u8]) -> Option<End> {
+        let peer = lock(&self.inner).peer?;
+        let envelope = envelope::decode_message(message).ok()?;
+        if envelope.kind != Kind::DeviceJoin {
+            let others_may = matches!(
+                envelope.kind,
+                Kind::DeviceAdd | Kind::DeviceRemove | Kind::Manifest
+            );
+            return (envelope.sender != peer && !others_may).then_some(End::Close);
+        }
+        if envelope.sender != peer {
+            return Some(End::Close);
+        }
+        let Some(Join::Member { code, asked, .. }) = &self.join else {
+            return None;
+        };
+        // A repeat while the user decides: the question stays.
+        if asked.is_some() {
+            return None;
+        }
+        let code = Arc::clone(code);
+        let (shown, first, declined) = {
+            let code = lock(&code);
+            (code.shown, code.first, code.declined)
+        };
+        if !shown {
+            return None;
+        }
+        let action = lock(&self.node).answer_join(message, first.as_ref());
+        match action {
+            Err(e) if e.code() == Some(ErrorCode::DeviceRejected) => {
+                self.reject_join_message(message, peer)
+            }
+            Err(_) | Ok(JoinAction::Ignore) => None,
+            Ok(JoinAction::SendChain) => {
+                lock(&code).first.get_or_insert(peer);
+                self.answered(peer)
+            }
+            Ok(JoinAction::Ask) if declined => self.reject_join_message(message, peer),
+            Ok(JoinAction::Ask) => {
+                lock(&code).first = Some(peer);
+                if let Some(Join::Member { asked, .. }) = &mut self.join {
+                    *asked = Some(message.to_vec());
+                }
+                lock(&self.inner).question = true;
+                self.event(ConnectionEvent::JoinRequest {
+                    key: peer,
+                    short_fingerprint: short_fingerprint(&peer),
+                });
+                None
+            }
+        }
+    }
+
+    /// The member's user answered the `DEVICE_JOIN`: the device is added and the chain
+    /// goes out, or `DEVICE_REJECTED` does.
+    fn join_answer(&mut self) -> Option<End> {
+        let (answer, peer) = {
+            let mut inner = lock(&self.inner);
+            (inner.join_answer.take()?, inner.peer?)
+        };
+        let Some(Join::Member { code, asked, .. }) = &mut self.join else {
+            return None;
+        };
+        let message = asked.take()?;
+        if !answer {
+            lock(code).declined = true;
+            return self.reject_join_message(&message, peer);
+        }
+        let added = lock(&self.node).add_joined_device(&message);
+        match added {
+            Ok(()) => self.answered(peer),
+            Err(e) if e.code() == Some(ErrorCode::DeviceRejected) => {
+                self.reject_join_message(&message, peer)
+            }
+            Err(e) => {
+                self.event(ConnectionEvent::Failed {
+                    message: e.to_string(),
+                });
+                Some(End::Close)
+            }
+        }
+    }
+
+    /// A message of the member before its answer, at the new device: the chain is kept
+    /// until the member's `MANIFEST` ends it, and then checked by step 5 of
+    /// `spec/keys.md`, section 5.2; a `DEVICE_REJECTED` is the other answer.
+    fn on_device_join(&mut self, message: &[u8]) -> Option<End> {
+        let peer = lock(&self.inner).peer?;
+        let envelope = envelope::decode_message(message).ok()?;
+        let Some(Join::Device { member, chain, .. }) = &mut self.join else {
+            return None;
+        };
+        match envelope.kind {
+            Kind::DeviceAdd | Kind::DeviceRemove => {
+                chain.push(message.to_vec());
+                None
+            }
+            Kind::Error if envelope.sender == peer => {
+                let rejected = verify_live_message(message, &peer)
+                    && envelope::decode_body(Kind::Error, &envelope.body).is_ok_and(|body| {
+                        matches!(
+                            body.field("code"),
+                            Some(Value::Enum { symbol, .. }) if symbol == ErrorCode::DeviceRejected.as_str()
+                        )
+                    });
+                if rejected {
+                    self.event(ConnectionEvent::Rejected {
+                        code: ErrorCode::DeviceRejected,
+                    });
+                }
+                None
+            }
+            Kind::Manifest if envelope.sender == peer => {
+                let (member, chain) = (*member, std::mem::take(chain));
+                let taken = lock(&self.node).take_join_chain(&member, &chain);
+                match taken {
+                    Ok(true) => {
+                        self.event(ConnectionEvent::Joined);
+                        self.answered(peer)
+                            .or_else(|| self.on_sibling_message(message))
+                    }
+                    Ok(false) => {
+                        // Nothing of the chain is taken, and no ERROR goes out.
+                        self.event(ConnectionEvent::Rejected {
+                            code: ErrorCode::JoinInvalid,
+                        });
+                        Some(End::Close)
+                    }
+                    Err(e) => {
+                        self.event(ConnectionEvent::Failed {
+                            message: e.to_string(),
+                        });
+                        Some(End::Close)
+                    }
+                }
+            }
+            Kind::Manifest => None,
+            _ => (envelope.sender != peer).then_some(End::Close),
+        }
+    }
+
+    /// A `DEVICE_JOIN` in a connection to a device of the app's own set: in the
+    /// connection that the app's join code opened, a repeat of its key, current by now,
+    /// gets the chain again; elsewhere it is ignored. One of another key than the
+    /// connection key closes the connection (`spec/protocol.md`, section 3.1).
+    fn repeated_join(&mut self, message: &[u8]) -> Option<End> {
+        let peer = lock(&self.inner).peer?;
+        let sender = envelope::decode_message(message).ok()?.sender;
+        if sender != peer {
+            return Some(End::Close);
+        }
+        if !matches!(self.join, Some(Join::Member { .. })) {
+            return None;
+        }
+        let node = lock(&self.node);
+        if let Ok(JoinAction::SendChain) = node.answer_join(message, Some(&peer))
+            && let Ok(chain) = own_chain(node.store())
+        {
+            drop(node);
+            lock(&self.inner).outgoing.extend(chain);
         }
         None
     }

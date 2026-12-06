@@ -476,7 +476,6 @@ impl DeviceSetReceiver {
 
 /// What a member does with a `DEVICE_JOIN` (section 5.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(any(test, feature = "conformance"))]
 pub(crate) enum JoinAction {
     /// Ask its user whether to add the device.
     Ask,
@@ -487,7 +486,6 @@ pub(crate) enum JoinAction {
 }
 
 /// The set of a member, as a `DEVICE_JOIN` is answered by it.
-#[cfg(any(test, feature = "conformance"))]
 pub(crate) struct Member<'a> {
     /// The member's own key.
     pub(crate) key: &'a Key,
@@ -506,7 +504,6 @@ pub(crate) struct Member<'a> {
 /// [`ErrorCode::SignatureInvalid`] for a message whose signature does not verify, and
 /// [`ErrorCode::DeviceRejected`] for a proof that does not verify or a removed key of the
 /// set.
-#[cfg(any(test, feature = "conformance"))]
 pub(crate) fn answer_device_join(
     message: &[u8],
     member: &Member<'_>,
@@ -548,9 +545,26 @@ pub(crate) fn answer_device_join(
     Ok(JoinAction::Ask)
 }
 
+/// The `sender` and the `proof` of the `DEVICE_JOIN` `message`.
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidMessage`] for a message of another kind or with a broken body,
+/// and the errors of [`decode_message`].
+pub(crate) fn join_proof(message: &[u8]) -> Result<(Key, [u8; 64]), Error> {
+    let envelope = decode_message(message)?;
+    if envelope.kind != Kind::DeviceJoin {
+        return Err(Error::axt(
+            ErrorCode::InvalidMessage,
+            format!("{} is no DEVICE_JOIN", envelope.kind.symbol()),
+        ));
+    }
+    let body = decode_body(Kind::DeviceJoin, &envelope.body)?;
+    Ok((envelope.sender, fixed_field(&body, "proof")?))
+}
+
 /// Whether a new device with the key `device` takes `chain`, the answer to its
 /// `DEVICE_JOIN` to `member` (section 5.2, step 5).
-#[cfg(any(test, feature = "conformance"))]
 pub(crate) fn takes_join_chain(chain: &[Vec<u8>], member: &Key, device: &Key) -> bool {
     let mut added = false;
     for message in chain {
