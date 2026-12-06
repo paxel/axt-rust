@@ -1176,7 +1176,7 @@ impl Device {
             self.app_acks.entry(signer).or_default().push(AckEntry {
                 id: rec.id.clone(),
                 version,
-                outcome,
+                outcome: outcome.to_owned(),
                 receiver_version,
                 kept_fields: kept_fields.clone(),
             });
@@ -1561,7 +1561,7 @@ impl Device {
             self.app_acks.entry(signer).or_default().push(AckEntry {
                 id,
                 version,
-                outcome,
+                outcome: outcome.to_owned(),
                 receiver_version: version,
                 kept_fields: Vec::new(),
             });

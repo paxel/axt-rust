@@ -21,7 +21,7 @@ use super::{Day, Device, Full, Hash, Held, Id, Kept, Part, Ref, parts};
 pub(crate) type KeptProposal = (Vec<u8>, Id, Day, bool);
 
 /// The sender's layer of a received record and its kept message (sections 17.1 and 20.1).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Received {
     /// The full name of its type; a tombstone for an id the device did not have holds
     /// none.
@@ -43,19 +43,23 @@ pub(crate) struct Received {
 
 /// A known sender other than the device's own set, with what the device keeps of it in
 /// order to pass it on (section 20.1).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Sender {
     /// The key by which the device first knew it: the `origin` of its layers.
     pub(crate) first: Key,
     /// The additions and removals applied, in their order.
     pub(crate) chain: Vec<Vec<u8>>,
     /// The kept manifests: revision and message, by key.
+    #[serde(with = "super::stored::pairs")]
     pub(crate) manifests: BTreeMap<Key, (i64, Vec<u8>)>,
     /// Its records, by id.
+    #[serde(with = "super::stored::pairs")]
     pub(crate) records: BTreeMap<Id, Received>,
     /// The ids of its records as text.
+    #[serde(with = "super::stored::pairs")]
     pub(crate) ids: BTreeMap<Id, String>,
     /// The texts of the schemas of its layers, kept apart (section 21.4).
+    #[serde(with = "super::stored::pairs")]
     pub(crate) schemas: BTreeMap<SchemaPrint, String>,
     /// The keys whose kept manifest the device took from the key itself in a live
     /// connection (section 19.4).
@@ -65,6 +69,7 @@ pub(crate) struct Sender {
     pub(crate) known_by: Option<BTreeSet<Key>>,
     /// The `PROPOSAL` messages of the sender that the device keeps, by proposal id: the
     /// message, the record of the set, the day it took it, whether it showed it.
+    #[serde(with = "super::stored::pairs")]
     pub(crate) proposals: BTreeMap<Id, KeptProposal>,
 }
 

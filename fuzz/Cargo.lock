@@ -123,6 +123,7 @@ dependencies = [
  "rcgen",
  "regex",
  "rustls",
+ "serde",
  "serde_json",
  "sha2",
  "x25519-dalek",

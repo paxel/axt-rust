@@ -15,7 +15,7 @@ pub(crate) type SchemaPrint = [u8; 8];
 
 /// What a device keeps of one field, or of one part of a list merged per element
 /// (section 3.1).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) struct FieldState {
     /// The bytes the changing device wrote; `None` only in an owner's layer of a received
     /// record, for a change the owner discarded (section 21.1).
@@ -40,7 +40,9 @@ impl FieldState {
 }
 
 /// The mark of a deletion, or of its taking back (section 3.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub(crate) struct Removal {
     pub(crate) stamp: i64,
     pub(crate) device: Key,
@@ -63,7 +65,7 @@ impl Removal {
 }
 
 /// The state of a record on a device (section 3).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct State {
     /// The field states, by the name of the field or part.
     pub(crate) fields: BTreeMap<String, FieldState>,

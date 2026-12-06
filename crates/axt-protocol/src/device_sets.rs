@@ -136,7 +136,7 @@ impl ChangeResult {
 }
 
 /// The state of a record a receiver keeps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum RecordState {
     /// The record is there.
     There,
@@ -145,7 +145,7 @@ pub(crate) enum RecordState {
 }
 
 /// What a receiver keeps of one record: its version and its state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct KeptRecord {
     /// The record's version.
     pub(crate) version: i64,
@@ -154,7 +154,7 @@ pub(crate) struct KeptRecord {
 }
 
 /// A sender a receiver knows: its keys and its records.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct KnownSender {
     /// The name by which the receiver shows the sender.
     pub(crate) name: String,

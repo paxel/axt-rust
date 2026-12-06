@@ -11,6 +11,7 @@ use super::{
 };
 use crate::device_sets::Key;
 use crate::keys::SigningSeed;
+use crate::node::Store;
 use crate::siblings::{
     Device, DeviceInput, Full, Held, KeptInput, KnownInput, LayerAction, LayerInput, OnDelete,
     RecordInput, RecordView, Taken,
@@ -530,15 +531,59 @@ fn play(device: &mut Device, step: &Map<String, Json>) -> Result<Json, Failure> 
     Ok(answer)
 }
 
-/// `siblings` (section 5.14): the answer of each step.
+/// A store in memory, which the device of a session is kept in between its steps.
+#[derive(Default)]
+struct Kept(BTreeMap<String, Vec<u8>>);
+
+impl Store for Kept {
+    type Error = std::convert::Infallible;
+
+    fn read(&self, key: &str) -> Result<Option<Vec<u8>>, Self::Error> {
+        Ok(self.0.get(key).cloned())
+    }
+
+    fn write(&mut self, key: &str, value: &[u8]) -> Result<(), Self::Error> {
+        self.0.insert(key.to_owned(), value.to_vec());
+        Ok(())
+    }
+
+    fn delete(&mut self, key: &str) -> Result<(), Self::Error> {
+        self.0.remove(key);
+        Ok(())
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<String>, Self::Error> {
+        Ok(self
+            .0
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .cloned()
+            .collect())
+    }
+
+    fn transaction<T>(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> Result<T, crate::Error>,
+    ) -> Result<T, crate::Error> {
+        body(self)
+    }
+}
+
+/// `siblings` (section 5.14): the answer of each step. After each step the device is
+/// saved into a store and read back from it, as the library keeps it.
 pub(super) fn siblings(input: &Map<String, Json>) -> Result<Json, Failure> {
-    let mut device = device_of(object(input, "device")?)?;
+    let device = device_of(object(input, "device")?)?;
+    let mut store = Kept::default();
+    device.save(&mut store, &BTreeMap::new())?;
+    let (mut device, mut snapshot) = Device::load(&store, device.into_transient())?;
     let mut steps = Vec::new();
     for step in list(input, "steps") {
         let step = step
             .as_object()
             .ok_or_else(|| Failure::BadRequest("a step is no object".into()))?;
         steps.push(play(&mut device, step)?);
+        device.save(&mut store, &snapshot)?;
+        (device, snapshot) = Device::load(&store, device.into_transient())?;
     }
     Ok(json!({"steps": steps}))
 }

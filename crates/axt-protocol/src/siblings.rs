@@ -13,6 +13,7 @@ mod others;
 mod parts;
 mod proposals;
 mod senders;
+mod stored;
 mod wire;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -64,7 +65,9 @@ const HOLDING_DAYS: i64 = TRANSPORTS_HOLDING / DAY_SECONDS;
 
 /// A record of the set by its id, or an owner's layer by the serial of its sender and
 /// its id.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub(crate) enum Ref {
     Record(Id),
     Layer(u64, Id),
@@ -72,7 +75,7 @@ pub(crate) enum Ref {
 
 /// One part of a state, as a device keeps what is delivered to a sibling (section 10.1):
 /// a field state whole, the removal, or the keep of an owner's layer.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Part {
     Field(String, FieldState),
     Removal(Removal),
@@ -80,7 +83,7 @@ pub(crate) enum Part {
 }
 
 /// A state with the keep that an owner's layer holds (section 21.1).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Full {
     pub(crate) state: State,
     pub(crate) keep: Option<Keep>,
@@ -156,7 +159,7 @@ fn device_merge(
 
 /// A record of the set or an owner's layer on the device, and what it keeps beside its
 /// state (section 3).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Held {
     /// The full name of its type.
     pub(crate) type_name: String,
@@ -175,7 +178,7 @@ pub(crate) struct Held {
 }
 
 /// What a `CHANGE` of a record carries besides its state stamp (section 10.2).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Content {
     whole: bool,
     removal: Option<Removal>,
@@ -199,7 +202,7 @@ impl Content {
 
 /// What a device keeps for one sibling and one record (section 10.1), and what it needs
 /// to follow sections 10.2, 10.3 and 21.5.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Kept {
     /// Whether the record is known to the sibling.
     pub(crate) known: bool,
@@ -241,11 +244,11 @@ impl Default for Kept {
 }
 
 /// An entry of an `ACK` the device owes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct AckEntry {
     id: String,
     version: i64,
-    outcome: &'static str,
+    outcome: String,
     receiver_version: i64,
     kept_fields: Vec<String>,
 }
@@ -256,7 +259,7 @@ impl AckEntry {
         Self {
             id: id.to_owned(),
             version: 1,
-            outcome,
+            outcome: outcome.to_owned(),
             receiver_version: 1,
             kept_fields: Vec::new(),
         }
@@ -264,7 +267,7 @@ impl AckEntry {
 }
 
 /// Where the device stands with a request of a sibling (section 11.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Acted {
     Answering,
     Answered,
@@ -273,7 +276,7 @@ enum Acted {
 
 /// A forward the device sent: the hash of its kept message, the day it last went, its id
 /// as text and the serial of its sender.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Forward {
     hash: Hash,
     day: Day,
@@ -282,36 +285,50 @@ struct Forward {
 }
 
 /// What the device keeps for one sibling.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct Sibling {
+    /// Whether the device has a channel to it now: a live connection, or in the
+    /// conformance adapter every channel the session models.
+    #[serde(skip)]
+    open: bool,
     /// The schemas of its current offers, by fingerprint.
+    #[serde(skip)]
     offered: BTreeMap<SchemaPrint, String>,
     /// The fingerprints of the device's own offers it accepted.
+    #[serde(skip)]
     accepted: BTreeSet<SchemaPrint>,
     /// Those it declined.
+    #[serde(skip)]
     declined: BTreeSet<SchemaPrint>,
     /// The device's open offers: fingerprint and full name, by offer id.
+    #[serde(skip)]
     pending: BTreeMap<Id, (SchemaPrint, String)>,
     /// The `CHANGE` messages without an outcome: their parts, the day they last went and
     /// their record.
+    #[serde(with = "stored::pairs")]
     sent: BTreeMap<(Id, i64), (BTreeSet<Part>, Day, Ref)>,
     /// The acknowledgements it owes.
     acks: Vec<AckEntry>,
     /// The requests of the sibling it acted on.
+    #[serde(with = "stored::pairs")]
     acted: BTreeMap<Id, Acted>,
     /// Those not yet answered, with their ids as text.
+    #[serde(with = "stored::pairs")]
     answering: BTreeMap<Id, String>,
     /// The records an answer still lacks.
     left: BTreeSet<Ref>,
     /// The revisions of the manifests passed on to it, by the key they are of.
+    #[serde(with = "stored::pairs")]
     passed: BTreeMap<Key, i64>,
     /// The kept messages delivered to it (section 20.2).
     fdelivered: BTreeSet<Hash>,
     /// Those for which an error settled a forward.
     fsettled: BTreeSet<Hash>,
     /// Those that went in the channel and wait for an outcome there.
+    #[serde(skip)]
     fgone: BTreeSet<Hash>,
     /// The forwards without an outcome, by id.
+    #[serde(with = "stored::pairs")]
     forwards: BTreeMap<Id, Forward>,
     /// Whether forwards of an answer are to go.
     fanswer: bool,
@@ -326,6 +343,14 @@ struct Sibling {
 }
 
 impl Sibling {
+    /// A sibling with a channel.
+    fn open() -> Self {
+        Self {
+            open: true,
+            ..Self::default()
+        }
+    }
+
     /// Forgets what the device kept of the messages of other apps for the sibling.
     fn forget_forwards(&mut self) {
         self.fdelivered.clear();
@@ -567,7 +592,7 @@ pub(crate) struct Device {
 
 /// A forwarded addition or removal kept to be tried again (section 19.3): the message,
 /// its signer and device, whether it adds, and the sibling that forwarded it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Early {
     message: Vec<u8>,
     signer: Key,
@@ -631,7 +656,7 @@ impl Device {
             sib: input
                 .siblings
                 .iter()
-                .map(|s| (*s, Sibling::default()))
+                .map(|s| (*s, Sibling::open()))
                 .collect(),
             after_acks: Vec::new(),
             app_acks: BTreeMap::new(),
@@ -699,6 +724,16 @@ impl Device {
         if let Some(s) = self.sib.get_mut(to) {
             s.passed.insert(of, revision);
         }
+    }
+
+    /// The siblings with which the device has a channel now: it sends only to those,
+    /// and what is due for another waits for its next channel (section 10.3).
+    fn open_siblings(&self) -> Vec<Key> {
+        self.siblings
+            .iter()
+            .filter(|k| self.sib.get(*k).is_some_and(|s| s.open))
+            .copied()
+            .collect()
     }
 
     fn sibling(&mut self, key: &Key) -> Option<&mut Sibling> {
@@ -906,7 +941,7 @@ impl Device {
 
     fn send_once(&mut self) -> Result<Sent, Error> {
         let mut out = Vec::new();
-        let siblings: Vec<Key> = self.siblings.iter().copied().collect();
+        let siblings = self.open_siblings();
         for sibling in siblings {
             let mut lacking: BTreeMap<SchemaPrint, (i64, String)> = BTreeMap::new();
             out.extend(self.forward_due(&sibling)?);
@@ -1230,7 +1265,7 @@ impl Device {
     /// Each sibling gets the kept `MANIFEST` of every other current device of the set,
     /// once for each kept one.
     fn pass_on(&mut self) {
-        let siblings: Vec<Key> = self.siblings.iter().copied().collect();
+        let siblings = self.open_siblings();
         for to in siblings {
             for (of, (revision, m)) in &self.manifests {
                 if *of == to || !self.siblings.contains(of) {
@@ -1283,7 +1318,7 @@ impl Device {
     /// A device has joined the set and has a channel to this one (section 12.3).
     pub(crate) fn add(&mut self, sibling: Key) -> Result<Sent, Error> {
         self.siblings.insert(sibling);
-        self.sib.insert(sibling, Sibling::default());
+        self.sib.insert(sibling, Sibling::open());
         let mut out = Vec::new();
         if self.restored {
             // A restored device that learns of a device its backup did not hold acts
@@ -2138,7 +2173,7 @@ impl Device {
             s.acks.push(AckEntry {
                 id: rec.id.clone(),
                 version: rec.version,
-                outcome,
+                outcome: outcome.to_owned(),
                 receiver_version,
                 kept_fields: Vec::new(),
             });

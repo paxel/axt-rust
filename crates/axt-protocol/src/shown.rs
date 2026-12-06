@@ -13,7 +13,9 @@ use crate::value::Value;
 
 /// The keep of an owner's layer (section 21.1): the owner keeps the record against a
 /// deletion by its sender whose version is not above `version`, or gave that up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub(crate) struct Keep {
     pub(crate) stamp: i64,
     pub(crate) device: Key,
