@@ -601,7 +601,7 @@ impl<S: Store> AxtNode<S> {
             }
             // The device of the set keeps the file's chain, its MANIFEST and the records
             // applied, and forwards them to its siblings (`spec/sync.md`, section 17.2).
-            if let Some(known) = receiver.current_sender_of(&key) {
+            if receiver.current_sender_of(&key).is_some() {
                 let mut messages: Vec<(Vec<u8>, Option<String>)> =
                     file.chain.iter().map(|m| (m.clone(), None)).collect();
                 messages.extend(file.manifest_message.clone().map(|m| (m, None)));
@@ -611,7 +611,7 @@ impl<S: Store> AxtNode<S> {
                         messages.push((encode_message(&message.envelope)?, text));
                     }
                 }
-                stepped = take_in_device(store, &context, known, &messages, true)?;
+                stepped = take_in_device(store, &context, &messages, true)?;
             }
             Ok(FileResult {
                 accepted: true,

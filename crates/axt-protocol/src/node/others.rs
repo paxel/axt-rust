@@ -36,15 +36,15 @@ pub(crate) const TAKEN: [Kind; 6] = [
     Kind::DeviceRemove,
 ];
 
-/// The device of the set takes the message `m` of the known sender `known`, in a live
-/// connection or, with `file`, from a file; `text` is the writer schema of a `DATA`. The
+/// The device of the set takes `messages` of a known sender of the node, in a live
+/// connection or, with `file`, from a file, each with the writer schema of a `DATA`; the
+/// signer of each becomes a known sender of the device first if it is not one yet. The
 /// node's own path has decided the outcome toward the other app, so what the device
 /// would answer is dropped; it keeps the message and forwards it to its siblings. Nothing
 /// happens once the app's key is removed from its set.
 pub(crate) fn take_in_device<S: Store>(
     store: &mut S,
     context: &DeviceContext,
-    known: &KnownSender,
     messages: &[(Vec<u8>, Option<String>)],
     file: bool,
 ) -> Result<Option<Stepped>, Error> {
@@ -55,9 +55,11 @@ pub(crate) fn take_in_device<S: Store>(
         return Ok(None);
     }
     let ((), stepped) = in_device(store, context, |_, device, _| {
-        device.meet(&known.current, &known.removed);
         let mut sent = Vec::new();
         for (m, text) in messages {
+            if let Ok(envelope) = envelope::decode_message(m) {
+                device.meet(&envelope.sender);
+            }
             match device.take(m, text.as_deref(), file) {
                 Ok((_, more)) => sent.extend(more),
                 // The node's own path decided on the message.
@@ -328,8 +330,7 @@ impl<S: Store> AxtNode<S> {
     pub fn change_received(&mut self, sender: &str, id: &str, value: &Value) -> Result<(), Error> {
         let known = self.known_sender(sender)?;
         self.device_step(|_, device, _| {
-            device.meet(&known.current, &known.removed);
-            let key = signer_of(&known)?;
+            let key = signer_of(&known, device)?;
             let (_, sent) = device
                 .owner_set(&key, id, value)
                 .map_err(Fault::into_error)?;
@@ -349,8 +350,7 @@ impl<S: Store> AxtNode<S> {
     pub fn delete_received(&mut self, sender: &str, id: &str) -> Result<(), Error> {
         let known = self.known_sender(sender)?;
         self.device_step(|_, device, _| {
-            device.meet(&known.current, &known.removed);
-            let key = signer_of(&known)?;
+            let key = signer_of(&known, device)?;
             let (made, sent) = device
                 .layer_change(&key, id, &crate::siblings::LayerAction::Delete)
                 .map_err(Fault::into_error)?;
@@ -390,12 +390,13 @@ impl<S: Store> AxtNode<S> {
     }
 }
 
-/// A key of the known sender `known` by which the device finds it.
-fn signer_of(known: &KnownSender) -> Result<Key, Error> {
+/// A key of the known sender `known` by which `device` finds it, a current one first.
+fn signer_of(known: &KnownSender, device: &Device) -> Result<Key, Error> {
     known
         .current
-        .first()
-        .or_else(|| known.removed.first())
+        .iter()
+        .chain(&known.removed)
+        .find(|k| device.knows(k))
         .copied()
-        .ok_or_else(|| Error::axt(ErrorCode::RecordIdInvalid, "a sender without keys"))
+        .ok_or_else(|| Error::axt(ErrorCode::RecordIdInvalid, "a sender the set does not know"))
 }

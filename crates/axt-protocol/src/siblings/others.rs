@@ -1709,31 +1709,18 @@ impl Device {
         Some(ShownRecord { type_name, value })
     }
 
-    /// An accepted key of a known sender of the node, with the current and the removed
-    /// keys of that sender, becomes or stays a known sender of the device, known by its
-    /// own user (section 19.2).
-    pub(crate) fn meet(&mut self, current: &BTreeSet<Key>, removed: &BTreeSet<Key>) {
-        let serial = match current
-            .iter()
-            .chain(removed)
-            .find_map(|k| self.sender_of(k))
-        {
-            Some(serial) => serial,
-            None => match current.first() {
-                Some(first) => self.new_sender(*first),
-                None => return,
-            },
-        };
-        let name = serial.to_string();
-        if let Some(known) = self.book.senders.iter_mut().find(|k| k.name == name) {
-            known.removed.extend(removed.iter().copied());
-            known.current.extend(current.iter().copied());
-            let gone = known.removed.clone();
-            known.current.retain(|k| !gone.contains(k));
+    /// The key `key` of another app, which the app accepted (`spec/keys.md`, section
+    /// 3.2), becomes a known sender of the device if it is not one yet; the device learns
+    /// the rest of that sender's keys from its chain messages (as axt-dart's `meet`).
+    pub(crate) fn meet(&mut self, key: &Key) {
+        if self.sender_of(key).is_none() {
+            self.new_sender(*key);
         }
-        if let Some(sender) = self.senders.get_mut(&serial) {
-            sender.known_by = None;
-        }
+    }
+
+    /// Whether `key` is a current or a removed key of a known sender of the device.
+    pub(crate) fn knows(&self, key: &Key) -> bool {
+        self.sender_of(key).is_some()
     }
 
     /// The node gives the outcomes toward other apps itself: what the device would

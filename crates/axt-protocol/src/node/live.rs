@@ -80,12 +80,10 @@ impl<S: Store> AxtNode<S> {
                 });
                 save_senders(store, &receiver)?;
             }
-            if !first.is_empty()
-                && let Some(known) = receiver.current_sender_of(&key)
-            {
+            if !first.is_empty() && receiver.current_sender_of(&key).is_some() {
                 let messages: Vec<(Vec<u8>, Option<String>)> =
                     first.iter().map(|m| (m.clone(), None)).collect();
-                stepped = take_in_device(store, &context, known, &messages, false)?;
+                stepped = take_in_device(store, &context, &messages, false)?;
             }
             Ok(())
         })?;
@@ -169,9 +167,8 @@ impl<S: Store> AxtNode<S> {
                 } else {
                     receiver.sender_of_key(&envelope.sender)
                 };
-                if let Some(known) = known {
-                    stepped =
-                        take_in_device(store, &context, known, &[(message.to_vec(), None)], false)?;
+                if known.is_some() {
+                    stepped = take_in_device(store, &context, &[(message.to_vec(), None)], false)?;
                 }
                 Ok(received)
             })?;
@@ -207,9 +204,8 @@ impl<S: Store> AxtNode<S> {
             let text = envelope::decode_message(message)
                 .ok()
                 .and_then(|e| live.writer_text(&e.body));
-            if let Some(known) = receiver.current_sender_of(&sender_key) {
-                stepped =
-                    take_in_device(store, &context, known, &[(message.to_vec(), text)], false)?;
+            if receiver.current_sender_of(&sender_key).is_some() {
+                stepped = take_in_device(store, &context, &[(message.to_vec(), text)], false)?;
             }
             let Some((held, value)) = live.held_of(&key) else {
                 return Ok(received);

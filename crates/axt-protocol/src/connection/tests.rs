@@ -1427,3 +1427,78 @@ fn the_chain_of_a_first_contact_reaches_the_sibling_only_once_its_key_is_accepte
     to_a.close();
     closed(&to_a);
 }
+
+#[test]
+fn the_chain_messages_of_a_known_sender_reach_the_sibling_also_of_a_removed_key() {
+    use crate::device_sets::fixtures::{device_add, device_remove};
+    let (a, b) = set_of_two();
+    let (a_got, b_got) = (Got::default(), Got::default());
+    let (to_a, _from_b) = connect_set(&a, &b, &a_got, &b_got);
+    let (c, d, e) = (
+        TestKey::named("node c"),
+        TestKey::named("node d"),
+        TestKey::named("node e"),
+    );
+    let a_key = TestKey::named("node a").public;
+
+    // A knows the other app with its key c current and d removed: d added c, and c
+    // removed d.
+    let (d_adds_c, c_removes_d) = (device_add(&d, &c), device_remove(&c, &d));
+    {
+        let mut a = a.lock().unwrap();
+        a.accept_sender(d.public, &[]).unwrap();
+        a.live_chain(&d_adds_c).unwrap();
+        a.live_chain(&c_removes_d).unwrap();
+        assert_eq!(
+            a.key_state(&d.public).unwrap(),
+            crate::device_sets::KeyState::Removed
+        );
+    }
+
+    // c connects to A, a known sender, with no question.
+    let c_node = other_app();
+    let listener = AxtNode::listen_with(&a, "127.0.0.1:0", false, FAST).unwrap();
+    let address = listener.local_addr().unwrap();
+    let c_to_a = AxtNode::connect_with(
+        &c_node,
+        &code(a_key, address),
+        callbacks(&Got::default()),
+        FAST,
+    )
+    .unwrap();
+    let _from_c = listener.accept(callbacks(&a_got)).unwrap();
+    wait_for(&c_to_a, |e| {
+        matches!(e, ConnectionEvent::Ready).then_some(())
+    });
+
+    // The chain message that the removed key d signed reaches B, and so does the
+    // removal that the current key c signed after it.
+    {
+        let mut inner = lock(&c_to_a.inner);
+        inner.outgoing.push_back(d_adds_c.clone());
+        inner.outgoing.push_back(c_removes_d.clone());
+    }
+    kept_until(&b, |(chain, _)| {
+        chain == &[d_adds_c.clone(), c_removes_d.clone()]
+    });
+
+    // A removal that the current key c signs of a key that A takes in this connection
+    // reaches B as well.
+    let (c_adds_e, c_removes_e) = (device_add(&c, &e), device_remove(&c, &e));
+    {
+        let mut inner = lock(&c_to_a.inner);
+        inner.outgoing.push_back(c_adds_e.clone());
+        inner.outgoing.push_back(c_removes_e.clone());
+    }
+    kept_until(&b, |(chain, _)| chain.contains(&c_removes_e));
+    assert!(kept_of_others(&b).0.contains(&c_adds_e));
+    assert_eq!(
+        a.lock().unwrap().key_state(&e.public).unwrap(),
+        crate::device_sets::KeyState::Removed
+    );
+
+    c_to_a.close();
+    closed(&c_to_a);
+    to_a.close();
+    closed(&to_a);
+}
