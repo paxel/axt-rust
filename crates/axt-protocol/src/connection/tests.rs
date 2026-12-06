@@ -1277,7 +1277,27 @@ fn the_owners_change_of_one_element_and_the_senders_change_of_another_both_reach
         vec![card.clone()],
     )));
     let (a_got, b_got) = (Got::default(), Got::default());
-    let (to_a, _from_b) = connect_set(&a, &b, &a_got, &b_got);
+    // B's app holds what it gets, and gives it as its current value.
+    let held = Arc::new(Mutex::new(None::<Value>));
+    let b_callbacks = {
+        let (got, on_record, current) = (Arc::clone(&b_got), Arc::clone(&held), Arc::clone(&held));
+        Callbacks {
+            on_record: Box::new(move |_, change: RecordChange| {
+                on_record.lock().unwrap().clone_from(&change.value);
+                got.lock().unwrap().push(change);
+                Ok(())
+            }),
+            current_value: Box::new(move |_, _, _| Ok(current.lock().unwrap().clone())),
+        }
+    };
+    let listener = AxtNode::listen_with(&a, "127.0.0.1:0", false, FAST).unwrap();
+    let address = listener.local_addr().unwrap();
+    let a_key = TestKey::named("node a").public;
+    let to_a = AxtNode::connect_with(&b, &code(a_key, address), b_callbacks, FAST).unwrap();
+    let _from_b = listener.accept(callbacks(&a_got)).unwrap();
+    wait_for(&to_a, |e| {
+        matches!(e, ConnectionEvent::Opened { .. }).then_some(())
+    });
     let (c_to_a, _a_from_c) = connect_app_offering(&a, &c, &a_got, &card);
     let c_name = crate::value::hex(&TestKey::named("node c").public);
     // A card of two extensions of types no app knows, each kept as its bytes.
@@ -1322,17 +1342,23 @@ fn the_owners_change_of_one_element_and_the_senders_change_of_another_both_reach
         .send(&[OutgoingRecord::new(ID, &card, value(0, 6)).with_links()])
         .unwrap();
     acknowledged(&c_to_a);
-    // The app gets the forwarded record from the node's own path (it holds no value).
-    assert_eq!(shown(), Some(value(0, 6)));
+    assert_eq!(shown(), Some(value(4, 6)));
     let c_key = TestKey::named("node c").public;
-    let on_device = b
-        .lock()
-        .unwrap()
-        .device_step(|_, device, _| Ok((device.shown_received(&c_key, ID), Vec::new())))
-        .unwrap()
-        .and_then(|shown| shown.value)
-        .map(|(_, value)| value);
-    assert_eq!(on_device, Some(value(4, 6)));
+    let on_device = || {
+        b.lock()
+            .unwrap()
+            .device_step(|_, device, _| Ok((device.shown_received(&c_key, ID), Vec::new())))
+            .unwrap()
+            .and_then(|shown| shown.value)
+            .map(|(_, value)| value)
+    };
+    for _ in 0..1000 {
+        if on_device() == Some(value(4, 6)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(on_device(), Some(value(4, 6)));
 
     c_to_a.close();
     closed(&c_to_a);
