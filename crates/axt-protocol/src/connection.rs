@@ -271,7 +271,9 @@ impl<S: Store + Send + 'static> AxtNode<S> {
     ///
     /// # Errors
     ///
-    /// When the address cannot be bound or the certificate cannot be made.
+    /// When the address cannot be bound or the certificate cannot be made; an error of
+    /// the kind `Other` holding `NOT_ACCEPTED` while a `DEVICE_JOIN` of the app's key is
+    /// not completed (see [`AxtNode::connect_join`]).
     pub fn listen(node: &Arc<Mutex<Self>>, address: impl ToSocketAddrs) -> io::Result<Listener<S>> {
         Self::listen_with(node, address, Timing::SPEC)
     }
@@ -356,7 +358,9 @@ impl<S: Store + Send + 'static> AxtNode<S> {
     ///
     /// # Errors
     ///
-    /// When the TLS configuration cannot be made.
+    /// When the TLS configuration cannot be made; an error of the kind `Other` holding
+    /// `NOT_ACCEPTED` while a `DEVICE_JOIN` of the app's key is not completed (see
+    /// [`AxtNode::connect_join`]).
     pub fn connect(
         node: &Arc<Mutex<Self>>,
         addresses: &[SocketAddr],
