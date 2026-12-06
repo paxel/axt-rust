@@ -38,6 +38,11 @@ miniz_oxide = "0.9.1"
 # into the binary so that every platform reads the same rules (spec/time.md, section 6).
 jiff = { version = "1.0.2", default-features = false, features = ["std", "tzdb-bundle-always"], optional = true }
 
+# Live connections on the local network (spec/transports.md, section 4): TLS 1.3 alone with
+# the crypto of ring, and the self-signed P-256 certificate of each listen.
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
+rcgen = { version = "0.14.11", default-features = false, features = ["crypto", "ring"] }
+
 [dev-dependencies]
 # The tests of the sealing, which run without the feature conformance as well.
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }

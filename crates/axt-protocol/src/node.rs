@@ -10,6 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 
+mod live;
+
 use crate::container::write_container;
 use crate::device_sets::{DeviceSetReceiver, KeptRecord, Key, KeyState, KnownSender, RecordState};
 use crate::ed25519::{public_key_of, sign};
@@ -1386,6 +1388,17 @@ impl Signer<'_> {
         record: Option<RecordRef>,
         body: Vec<u8>,
     ) -> Result<Vec<u8>, Error> {
+        let message = self.message(kind, record, body)?;
+        Ok(message.get(10..).map(<[u8]>::to_vec).unwrap_or_default())
+    }
+
+    /// The live message of `kind` of the app, signed.
+    fn message(
+        &self,
+        kind: Kind,
+        record: Option<RecordRef>,
+        body: Vec<u8>,
+    ) -> Result<Vec<u8>, Error> {
         let mut message = encode_message(&Envelope {
             kind,
             sender: self.public_key,
@@ -1399,7 +1412,7 @@ impl Signer<'_> {
         if let Some((_, last)) = message.split_last_chunk_mut::<64>() {
             *last = signature;
         }
-        Ok(message.get(10..).map(<[u8]>::to_vec).unwrap_or_default())
+        Ok(message)
     }
 }
 
@@ -1476,6 +1489,39 @@ fn write_file<S: Store>(
     receiver: Option<&Key>,
     own_user: bool,
 ) -> Result<Vec<u8>, Error> {
+    let body = axt_body(
+        "axt.Manifest",
+        &revised_manifest(store, manifest)?,
+        ErrorCode::ManifestInvalid,
+    )?;
+    let mut datums = vec![signer.datum(Kind::Manifest, None, body)?];
+    let mut types: Vec<&TypeDescription> = Vec::new();
+    datums.extend(record_messages(
+        store, signer, now, shared, receiver, own_user, false, &mut types,
+    )?);
+    if let Some(receiver) = receiver {
+        datums.extend(withdrawals(store, signer, now, shared, receiver)?);
+    }
+    signed_file(signer, &types, &datums)
+}
+
+/// The record messages of `shared` to `receiver`, or of an export, in the transaction on
+/// `store`: the datums of a file, or with `live` the live messages; the writer types of
+/// their `DATA` are added to `types`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parts of a write, as write_file passes them on"
+)]
+fn record_messages<'a, S: Store>(
+    store: &mut S,
+    signer: &Signer<'_>,
+    now: &dyn Fn() -> i64,
+    shared: &[OutgoingRecord<'a>],
+    receiver: Option<&Key>,
+    own_user: bool,
+    live: bool,
+    types: &mut Vec<&'a TypeDescription>,
+) -> Result<Vec<Vec<u8>>, Error> {
     let own_name = hex(&signer.public_key);
     let shared_ids: HashSet<String> = shared
         .iter()
@@ -1484,18 +1530,9 @@ fn write_file<S: Store>(
         .collect();
     let own_keys = BTreeSet::from([signer.public_key]);
     let mut datums = Vec::new();
-    let mut types: Vec<&TypeDescription> = Vec::new();
-    let body = axt_body(
-        "axt.Manifest",
-        &revised_manifest(store, manifest)?,
-        ErrorCode::ManifestInvalid,
-    )?;
-    datums.push(signer.datum(Kind::Manifest, None, body)?);
     let to = receiver.map(|k| hex(k));
-    let mut ids = HashSet::new();
     for record in shared {
         let id = checked_record_key(&record.id)?;
-        ids.insert(id.clone());
         let (kind, body, digest) = match &record.record {
             None => (Kind::Delete, Vec::new(), hex(&Sha256::digest([]))),
             Some((type_description, value)) => {
@@ -1558,14 +1595,15 @@ fn write_file<S: Store>(
                 }
             }
         }
-        datums.push(signer.datum(
-            kind,
-            Some(RecordRef {
-                id: record.id.clone(),
-                version,
-            }),
-            body,
-        )?);
+        let record_ref = Some(RecordRef {
+            id: record.id.clone(),
+            version,
+        });
+        datums.push(if live {
+            signer.message(kind, record_ref, body)?
+        } else {
+            signer.datum(kind, record_ref, body)?
+        });
         if let Some(to) = &to {
             // Sending the record again supersedes its last withdrawal.
             store
@@ -1578,48 +1616,64 @@ fn write_file<S: Store>(
             )?;
         }
     }
-    if let (Some(to), Some(receiver)) = (&to, receiver) {
-        let prefix = format!("sent/{to}/");
-        for (key, sent) in list_json(store, &prefix)? {
-            let id = key.strip_prefix(&prefix).unwrap_or_default().to_owned();
-            if ids.contains(&id) {
-                continue;
-            }
-            let sent_id = sent
-                .get("id")
-                .and_then(Json::as_str)
-                .ok_or_else(|| unreadable(&key))?
-                .to_owned();
-            let withdrawal_key = format!("withdrawal/{to}/{id}");
-            let withdrawal = read_json(store, &withdrawal_key)?;
-            let version = if sent.get("kind").and_then(Json::as_str) == Some("DATA") {
-                let version = stamp(store, now)?;
-                write_json(store, &withdrawal_key, &json!(version))?;
-                version
-            } else if let Some(withdrawal) = withdrawal {
-                withdrawal
-                    .as_i64()
-                    .ok_or_else(|| unreadable(&withdrawal_key))?
-            } else {
-                continue;
-            };
-            let body = axt_body(
-                "axt.Withdraw",
-                &Value::Record(vec![("to".into(), Value::Fixed(receiver.to_vec()))]),
-                ErrorCode::InvalidMessage,
-            )?;
-            datums.push(signer.datum(
-                Kind::Withdraw,
-                Some(RecordRef {
-                    id: sent_id.clone(),
-                    version,
-                }),
-                body,
-            )?);
-            write_json(store, &key, &json!({"kind": "WITHDRAW", "id": sent_id}))?;
+    Ok(datums)
+}
+
+/// The `WITHDRAW` datums of a file to `receiver` for every record sent to it before that
+/// is not among `shared` now, in the transaction on `store`.
+fn withdrawals<S: Store>(
+    store: &mut S,
+    signer: &Signer<'_>,
+    now: &dyn Fn() -> i64,
+    shared: &[OutgoingRecord<'_>],
+    receiver: &Key,
+) -> Result<Vec<Vec<u8>>, Error> {
+    let to = hex(receiver);
+    let ids = shared
+        .iter()
+        .map(|record| checked_record_key(&record.id))
+        .collect::<Result<HashSet<_>, Error>>()?;
+    let mut datums = Vec::new();
+    let prefix = format!("sent/{to}/");
+    for (key, sent) in list_json(store, &prefix)? {
+        let id = key.strip_prefix(&prefix).unwrap_or_default().to_owned();
+        if ids.contains(&id) {
+            continue;
         }
+        let sent_id = sent
+            .get("id")
+            .and_then(Json::as_str)
+            .ok_or_else(|| unreadable(&key))?
+            .to_owned();
+        let withdrawal_key = format!("withdrawal/{to}/{id}");
+        let withdrawal = read_json(store, &withdrawal_key)?;
+        let version = if sent.get("kind").and_then(Json::as_str) == Some("DATA") {
+            let version = stamp(store, now)?;
+            write_json(store, &withdrawal_key, &json!(version))?;
+            version
+        } else if let Some(withdrawal) = withdrawal {
+            withdrawal
+                .as_i64()
+                .ok_or_else(|| unreadable(&withdrawal_key))?
+        } else {
+            continue;
+        };
+        let body = axt_body(
+            "axt.Withdraw",
+            &Value::Record(vec![("to".into(), Value::Fixed(receiver.to_vec()))]),
+            ErrorCode::InvalidMessage,
+        )?;
+        datums.push(signer.datum(
+            Kind::Withdraw,
+            Some(RecordRef {
+                id: sent_id.clone(),
+                version,
+            }),
+            body,
+        )?);
+        write_json(store, &key, &json!({"kind": "WITHDRAW", "id": sent_id}))?;
     }
-    signed_file(signer, &types, &datums)
+    Ok(datums)
 }
 
 /// The deflated file of `datums`, signed messages of `signer`, with the writer `types`
@@ -2082,7 +2136,7 @@ pub(crate) mod tests {
     }
 
     /// org.example.Memo, of two required texts.
-    fn memo() -> TypeDescription {
+    pub(crate) fn memo() -> TypeDescription {
         object_type(
             "org.example.Memo",
             vec![text_field("text"), text_field("note")],
@@ -2123,7 +2177,7 @@ pub(crate) mod tests {
     }
 
     /// A manifest content of `name` that takes `types`.
-    fn manifest(name: &str, types: &[&str]) -> Value {
+    pub(crate) fn manifest(name: &str, types: &[&str]) -> Value {
         record(vec![
             ("app_name", s(name)),
             ("app_url", Value::Null),
@@ -2139,7 +2193,11 @@ pub(crate) mod tests {
         ])
     }
 
-    fn open(key: &str, manifest: Value, readers: Vec<TypeDescription>) -> AxtNode<MemoryStore> {
+    pub(crate) fn open(
+        key: &str,
+        manifest: Value,
+        readers: Vec<TypeDescription>,
+    ) -> AxtNode<MemoryStore> {
         let mut config = NodeConfig::new(manifest);
         config.readers = readers;
         AxtNode::open(
@@ -2150,7 +2208,7 @@ pub(crate) mod tests {
         )
     }
 
-    fn memo_value(text: &str, note: &str) -> Value {
+    pub(crate) fn memo_value(text: &str, note: &str) -> Value {
         record(vec![("text", s(text)), ("note", s(note))])
     }
 

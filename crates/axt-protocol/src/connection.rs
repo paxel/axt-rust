@@ -1,0 +1,994 @@
+//! Live connections on the local network (AXT `spec/transports.md`, section 4, and
+//! `spec/protocol.md`, sections 3 to 14), run by the library.
+//!
+//! The app shares its [`AxtNode`] as an `Arc<Mutex<AxtNode<S>>>` and listens with
+//! [`AxtNode::listen`] or connects with [`AxtNode::connect`]. Each [`Connection`] runs its
+//! TCP and TLS on a thread of its own: the TLS handshake, the `HELLO` frames, the `PING`
+//! frames and the times of the connection. The app takes what happens from the blocking
+//! [`Connection::next_event`] and answers with the methods of the connection, from any
+//! thread.
+//!
+//! The thread locks the node while it processes a message of the other app, and runs
+//! the app's [`Callbacks`] then, inside the transaction of the store; the node is never
+//! locked while the thread waits for the network. A method of a connection that needs
+//! the node locks it first and the connection second, as the thread does.
+
+use std::collections::VecDeque;
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection};
+use sha2::{Digest, Sha256};
+
+use crate::device_sets::{Key, KeyState};
+use crate::envelope::{self, Kind};
+use crate::error::Error;
+use crate::limits::{
+    PROTOCOL_MANIFEST_WAIT, TRANSPORTS_IDLE_WAIT, TRANSPORTS_OPEN_WAIT, TRANSPORTS_PING_INTERVAL,
+};
+use crate::live_session::LiveApp;
+use crate::local::{self, Role, Session};
+use crate::node::{AxtNode, OutgoingRecord, RecordChange, Store, new_record_id};
+use crate::records::Outcome;
+use crate::signing::short_fingerprint;
+use crate::tls;
+use crate::type_description::TypeDescription;
+use crate::value::Value;
+
+/// The callback that gets each received record that changes what the app holds.
+pub type OnRecord<S> = Box<dyn FnMut(&mut S, RecordChange) -> Result<(), Error> + Send>;
+
+/// The callback that gives the app's current value of a received record.
+pub type CurrentValue<S> = Box<dyn FnMut(&S, &str, &str) -> Result<Option<Value>, Error> + Send>;
+
+/// What the app does with the records a connection receives, as for
+/// [`AxtNode::apply`]: both run on the connection's thread, inside the transaction of the
+/// store.
+pub struct Callbacks<S> {
+    /// Gets each record that changes what the app holds, with the store for the app's
+    /// own writes. An error rolls the transaction back: the record is not acknowledged,
+    /// and the connection closes.
+    pub on_record: OnRecord<S>,
+    /// Gives the app's current value of a received record by its sender's name and its
+    /// id in lower case, or `None` for one its user deleted.
+    pub current_value: CurrentValue<S>,
+}
+
+/// What happens in a [`Connection`], in order.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum ConnectionEvent {
+    /// Both `HELLO` frames are verified: `key` is the other app's signing key.
+    Opened {
+        /// The other app's key.
+        key: [u8; 32],
+    },
+    /// The other app's key is a key the app does not know and the connection did not
+    /// come from a scanned code: its user decides with [`Connection::accept_key`] or
+    /// [`Connection::close`] (`spec/keys.md`, section 3.2). Until then nothing of the
+    /// other app is applied.
+    KeyUnknown {
+        /// The key.
+        key: [u8; 32],
+        /// Its short fingerprint, for the user to compare.
+        short_fingerprint: String,
+        /// The app name of the other app's valid `MANIFEST`, if it named itself.
+        app_name: Option<String>,
+    },
+    /// The other app's valid `MANIFEST` is in and its key is accepted: the app may offer.
+    Ready,
+    /// The other app offers types that fit the app's manifest; the user answers with
+    /// [`Connection::answer_offer`]. Records of a type come only after it is accepted.
+    OfferWaiting {
+        /// The offer's id.
+        offer_id: String,
+        /// The offered types.
+        types: Vec<TypeDescription>,
+    },
+    /// The other app answered a type of an offer of the app.
+    Answered {
+        /// The type's full name.
+        type_name: String,
+        /// Whether it accepted it.
+        accepted: bool,
+    },
+    /// The other app acknowledged a record message of the app.
+    Acknowledged {
+        /// The record's id.
+        id: String,
+        /// The version of the record message.
+        version: i64,
+        /// What the other app did with it.
+        outcome: Outcome,
+    },
+    /// The other app reported an error about a message of the app.
+    ErrorReceived {
+        /// The error's code.
+        code: String,
+    },
+    /// The app's store or callbacks failed on a received record: its transaction was
+    /// rolled back, it is not acknowledged, and the connection closes.
+    Failed {
+        /// The failure.
+        message: String,
+    },
+    /// The connection has ended; no event follows.
+    Closed,
+}
+
+/// The times of a connection: those of the specification, shorter in tests.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Timing {
+    pub(crate) open: Duration,
+    pub(crate) manifest: Duration,
+    pub(crate) ping: Duration,
+    pub(crate) idle: Duration,
+    /// How long the thread waits for the network before it looks at the app's requests.
+    pub(crate) tick: Duration,
+}
+
+impl Timing {
+    /// The times of `types/axt/limits.json`.
+    const SPEC: Self = Self {
+        open: Duration::from_secs(TRANSPORTS_OPEN_WAIT),
+        manifest: Duration::from_secs(PROTOCOL_MANIFEST_WAIT),
+        ping: Duration::from_secs(TRANSPORTS_PING_INTERVAL),
+        idle: Duration::from_secs(TRANSPORTS_IDLE_WAIT),
+        tick: Duration::from_millis(20),
+    };
+}
+
+/// A TCP port on which the app listens for connections (`spec/transports.md`, section
+/// 4.1), with the TLS certificate of a new P-256 key that is never stored.
+pub struct Listener<S: Store> {
+    node: Arc<Mutex<AxtNode<S>>>,
+    tcp: TcpListener,
+    tls: Arc<ServerConfig>,
+    certificate: [u8; 32],
+    timing: Timing,
+}
+
+impl<S: Store> std::fmt::Debug for Listener<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Listener").field("tcp", &self.tcp).finish()
+    }
+}
+
+impl<S: Store + Send + 'static> Listener<S> {
+    /// The address and port it listens on, for the app's code.
+    ///
+    /// # Errors
+    ///
+    /// When the system cannot tell.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.tcp.local_addr()
+    }
+
+    /// Waits for the next client and gives its connection, whose records go to
+    /// `callbacks`. The TLS handshake and the `HELLO` follow on the connection's thread.
+    ///
+    /// # Errors
+    ///
+    /// When no TCP connection can be taken.
+    pub fn accept(&self, callbacks: Callbacks<S>) -> io::Result<Connection<S>> {
+        let (tcp, _) = self.tcp.accept()?;
+        let start = Start::Server {
+            tcp,
+            config: Arc::clone(&self.tls),
+            certificate: self.certificate,
+        };
+        Ok(Connection::start(
+            Arc::clone(&self.node),
+            start,
+            callbacks,
+            self.timing,
+        ))
+    }
+}
+
+impl<S: Store + Send + 'static> AxtNode<S> {
+    /// Listens on `address` for live connections on the local network, with the TLS
+    /// certificate of a new P-256 key (`spec/transports.md`, sections 4.1 and 4.3).
+    ///
+    /// # Errors
+    ///
+    /// When the address cannot be bound or the certificate cannot be made.
+    pub fn listen(node: &Arc<Mutex<Self>>, address: impl ToSocketAddrs) -> io::Result<Listener<S>> {
+        Self::listen_with(node, address, Timing::SPEC)
+    }
+
+    /// [`AxtNode::listen`] with the times `timing`.
+    pub(crate) fn listen_with(
+        node: &Arc<Mutex<Self>>,
+        address: impl ToSocketAddrs,
+        timing: Timing,
+    ) -> io::Result<Listener<S>> {
+        let (tls, certificate) = tls::server_config()?;
+        Ok(Listener {
+            node: Arc::clone(node),
+            tcp: TcpListener::bind(address)?,
+            tls,
+            certificate,
+            timing,
+        })
+    }
+
+    /// Connects to another app on the local network: it tries `addresses` in their
+    /// order and keeps the first connection that opens (`spec/transports.md`, section
+    /// 4.1). `expected_key` is the `signing_key` of a scanned code: the other app's
+    /// `HELLO` must carry it, and its key is then accepted without asking the user. The
+    /// connection's records go to `callbacks`.
+    ///
+    /// The connection runs on its own thread; [`ConnectionEvent::Opened`] or
+    /// [`ConnectionEvent::Closed`] tells how it went.
+    ///
+    /// # Errors
+    ///
+    /// When the TLS configuration cannot be made.
+    pub fn connect(
+        node: &Arc<Mutex<Self>>,
+        addresses: &[SocketAddr],
+        expected_key: Option<[u8; 32]>,
+        callbacks: Callbacks<S>,
+    ) -> io::Result<Connection<S>> {
+        Self::connect_with(node, addresses, expected_key, callbacks, Timing::SPEC)
+    }
+
+    /// [`AxtNode::connect`] with the times `timing`.
+    pub(crate) fn connect_with(
+        node: &Arc<Mutex<Self>>,
+        addresses: &[SocketAddr],
+        expected_key: Option<[u8; 32]>,
+        callbacks: Callbacks<S>,
+        timing: Timing,
+    ) -> io::Result<Connection<S>> {
+        let start = Start::Client {
+            addresses: addresses.to_vec(),
+            config: tls::client_config()?,
+            expected: expected_key,
+        };
+        Ok(Connection::start(
+            Arc::clone(node),
+            start,
+            callbacks,
+            timing,
+        ))
+    }
+}
+
+/// How a connection's thread begins.
+enum Start {
+    /// As the server, on a TCP connection it took.
+    Server {
+        tcp: TcpStream,
+        config: Arc<ServerConfig>,
+        certificate: [u8; 32],
+    },
+    /// As the client, trying the addresses in order.
+    Client {
+        addresses: Vec<SocketAddr>,
+        config: Arc<ClientConfig>,
+        expected: Option<Key>,
+    },
+}
+
+/// What the app and the connection's thread share of the connection.
+#[derive(Default)]
+struct Inner {
+    /// The app of the connection, once it is open.
+    live: Option<LiveApp>,
+    /// The other app's key, once its `HELLO` is verified.
+    peer: Option<Key>,
+    /// Whether its key is accepted.
+    accepted: bool,
+    /// The messages of the other app kept until its key is accepted.
+    held: Vec<Vec<u8>>,
+    /// The live messages to send.
+    outgoing: VecDeque<Vec<u8>>,
+    /// Whether the app asked to close.
+    close: bool,
+    /// Whether the connection has ended.
+    ended: bool,
+}
+
+/// One live connection with another app (`spec/transports.md`, section 4).
+///
+/// Its methods may be called from any thread. Dropping it does not close it; call
+/// [`Connection::close`].
+pub struct Connection<S: Store> {
+    node: Arc<Mutex<AxtNode<S>>>,
+    inner: Arc<Mutex<Inner>>,
+    events: Mutex<Receiver<ConnectionEvent>>,
+}
+
+impl<S: Store> std::fmt::Debug for Connection<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Connection").finish_non_exhaustive()
+    }
+}
+
+/// The value behind a lock, also after another thread panicked while holding it.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The error of a request the connection cannot take now.
+fn not_now(why: &str) -> Error {
+    Error::axt(crate::error::ErrorCode::NotAccepted, why)
+}
+
+impl<S: Store + Send + 'static> Connection<S> {
+    /// The connection of `start`, whose thread is started.
+    fn start(
+        node: Arc<Mutex<AxtNode<S>>>,
+        start: Start,
+        callbacks: Callbacks<S>,
+        timing: Timing,
+    ) -> Self {
+        let inner = Arc::new(Mutex::new(Inner::default()));
+        let (events, receiver) = channel();
+        let mut runner = Runner {
+            node: Arc::clone(&node),
+            inner: Arc::clone(&inner),
+            events,
+            callbacks,
+            timing,
+            expected: None,
+            asked: false,
+            ready: false,
+            errors_seen: 0,
+        };
+        thread::spawn(move || {
+            runner.run(start);
+            lock(&runner.inner).ended = true;
+            // The receiver may be gone; the event is then for no one.
+            let _ = runner.events.send(ConnectionEvent::Closed);
+        });
+        Self {
+            node,
+            inner,
+            events: Mutex::new(receiver),
+        }
+    }
+}
+
+impl<S: Store> Connection<S> {
+    /// The next event, waiting for it; `None` after [`ConnectionEvent::Closed`].
+    pub fn next_event(&self) -> Option<ConnectionEvent> {
+        lock(&self.events).recv().ok()
+    }
+
+    /// The next event if one is there within `timeout`.
+    pub fn next_event_within(&self, timeout: Duration) -> Option<ConnectionEvent> {
+        lock(&self.events).recv_timeout(timeout).ok()
+    }
+
+    /// The other app's key, once its `HELLO` is verified.
+    pub fn peer_key(&self) -> Option<[u8; 32]> {
+        lock(&self.inner).peer
+    }
+
+    /// The user accepts the other app's key after [`ConnectionEvent::KeyUnknown`]: the
+    /// app remembers it as a new sender, and the messages kept until now are processed.
+    ///
+    /// # Errors
+    ///
+    /// `NOT_ACCEPTED` before the connection is open; [`Error::Store`] when the store
+    /// fails.
+    pub fn accept_key(&self) -> Result<(), Error> {
+        let mut node = lock(&self.node);
+        let mut inner = lock(&self.inner);
+        let peer = inner
+            .peer
+            .ok_or_else(|| not_now("the connection is not open"))?;
+        node.accept_sender(peer)?;
+        inner.accepted = true;
+        Ok(())
+    }
+
+    /// The user's answer to the offer `offer_id` of [`ConnectionEvent::OfferWaiting`]:
+    /// the types named in `accepted` are accepted, the others declined with
+    /// `NOT_WANTED`.
+    ///
+    /// # Errors
+    ///
+    /// `NOT_ACCEPTED` before the connection is open; otherwise only when the answer
+    /// cannot be written.
+    pub fn answer_offer(&self, offer_id: &str, accepted: &[&str]) -> Result<(), Error> {
+        let mut inner = lock(&self.inner);
+        let live = inner
+            .live
+            .as_mut()
+            .ok_or_else(|| not_now("the connection is not open"))?;
+        let replies = live.answer_waiting(offer_id, accepted)?;
+        inner.outgoing.extend(replies);
+        Ok(())
+    }
+
+    /// Offers `types`, each with the number of records the app is about to send of it,
+    /// or `0`, and gives the offer's id. The app sends records of a type after
+    /// [`ConnectionEvent::Answered`] accepts it.
+    ///
+    /// # Errors
+    ///
+    /// `NOT_ACCEPTED` before [`ConnectionEvent::Ready`]; `DESCRIPTION_INVALID` for a type
+    /// that is no object type; [`Error::Store`] when the system gives no random bytes.
+    pub fn offer(&self, types: &[(&TypeDescription, i64)]) -> Result<String, Error> {
+        let mut inner = lock(&self.inner);
+        if !inner.accepted {
+            return Err(not_now("the other app's key is not accepted"));
+        }
+        let live = inner
+            .live
+            .as_mut()
+            .filter(|live| live.has_peer_manifest())
+            .ok_or_else(|| not_now("the other app's manifest is not in"))?;
+        let offer_id = new_record_id().map_err(Error::store)?;
+        let types: Vec<(Value, i64)> = types
+            .iter()
+            .map(|(description, count)| (description.datum().clone(), *count))
+            .collect();
+        let message = live.offer(&offer_id, &types)?;
+        inner.outgoing.push_back(message);
+        Ok(offer_id)
+    }
+
+    /// Sends `records`, each a record of a type the other app accepted in the
+    /// connection or the deletion of one, under the version [`AxtNode::write_file`]
+    /// gives it. A record goes without its links unless it is
+    /// [`OutgoingRecord::with_links`].
+    ///
+    /// # Errors
+    ///
+    /// `NOT_ACCEPTED` before [`ConnectionEvent::Ready`] or for a record of a type
+    /// without an accepted offer; the errors of [`AxtNode::write_file`]. Nothing is sent
+    /// then.
+    pub fn send(&self, records: &[OutgoingRecord<'_>]) -> Result<(), Error> {
+        let mut node = lock(&self.node);
+        let mut inner = lock(&self.inner);
+        let peer = inner
+            .peer
+            .ok_or_else(|| not_now("the connection is not open"))?;
+        let live = inner
+            .live
+            .as_ref()
+            .filter(|live| live.has_peer_manifest())
+            .ok_or_else(|| not_now("the other app's manifest is not in"))?;
+        let accepted = |type_name: Option<&str>| match type_name {
+            Some(name) => live.accepted(name),
+            None => live.accepted_any(),
+        };
+        let messages = node.live_records(records, &peer, &accepted)?;
+        inner.outgoing.extend(messages);
+        Ok(())
+    }
+
+    /// Closes the connection: the thread sends the acknowledgements it owes, then the
+    /// TLS alert `close_notify`, and ends with [`ConnectionEvent::Closed`].
+    pub fn close(&self) {
+        lock(&self.inner).close = true;
+    }
+
+    /// Whether the connection has ended.
+    pub fn is_closed(&self) -> bool {
+        lock(&self.inner).ended
+    }
+}
+
+/// Why the connection ends.
+enum End {
+    /// This end closes it: it sends `close_notify`.
+    Close,
+    /// The other end closed it, or the network failed: nothing more is sent.
+    Gone,
+}
+
+/// The TCP connection and its TLS.
+struct Link {
+    tcp: TcpStream,
+    tls: rustls::Connection,
+}
+
+impl Link {
+    /// Writes every TLS record that waits.
+    fn flush(&mut self) -> io::Result<()> {
+        while self.tls.wants_write() {
+            self.tls.write_tls(&mut self.tcp)?;
+        }
+        Ok(())
+    }
+
+    /// Reads what has arrived within the read timeout and processes it: the plaintext
+    /// that came, `None` for a timeout, and an error when the connection has ended.
+    fn read(&mut self) -> io::Result<Option<Vec<u8>>> {
+        match self.tls.read_tls(&mut self.tcp) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        }
+        let state = self.tls.process_new_packets().map_err(io::Error::other)?;
+        let mut plain = vec![0; state.plaintext_bytes_to_read()];
+        self.tls.reader().read_exact(&mut plain)?;
+        if state.peer_has_closed() && plain.is_empty() {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        Ok(Some(plain))
+    }
+
+    /// Sends a frame.
+    fn frame(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.tls.writer().write_all(frame)?;
+        self.flush()
+    }
+
+    /// Sends `close_notify` and closes the TCP connection.
+    fn close(mut self) {
+        self.tls.send_close_notify();
+        // The connection ends either way.
+        let _ = self.flush();
+        let _ = self.tcp.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// An open connection: the link, the other end's key, the session, and the events of
+/// the frames that came after the other end's `HELLO`.
+type Opened = (Link, Key, Session, Vec<local::Event>);
+
+/// The frame of the live `message`.
+fn message_frame(message: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(message.len()).unwrap_or(u32::MAX);
+    let mut frame = local::header(2, length).to_vec();
+    frame.extend_from_slice(message);
+    frame
+}
+
+/// The connection's thread.
+struct Runner<S: Store> {
+    node: Arc<Mutex<AxtNode<S>>>,
+    inner: Arc<Mutex<Inner>>,
+    events: Sender<ConnectionEvent>,
+    callbacks: Callbacks<S>,
+    timing: Timing,
+    /// The `signing_key` of the code a client scanned.
+    expected: Option<Key>,
+    /// Whether the user was asked about the other app's key.
+    asked: bool,
+    /// Whether [`ConnectionEvent::Ready`] was given.
+    ready: bool,
+    /// How many errors of the other app were given as events.
+    errors_seen: usize,
+}
+
+impl<S: Store> Runner<S> {
+    fn event(&self, event: ConnectionEvent) {
+        // The app may have dropped the connection; the event is then for no one.
+        let _ = self.events.send(event);
+    }
+
+    /// Runs the connection from its start to its end.
+    fn run(&mut self, start: Start) {
+        let opened = match start {
+            Start::Server {
+                tcp,
+                config,
+                certificate,
+            } => {
+                let deadline = Instant::now().checked_add(self.timing.open);
+                ServerConnection::new(config)
+                    .map_err(io::Error::other)
+                    .and_then(|tls| {
+                        self.open(
+                            Link {
+                                tcp,
+                                tls: tls.into(),
+                            },
+                            Role::Server,
+                            Some(certificate),
+                            None,
+                            deadline,
+                        )
+                    })
+            }
+            Start::Client {
+                addresses,
+                config,
+                expected,
+            } => {
+                self.expected = expected;
+                self.open_client(&addresses, &config, expected)
+            }
+        };
+        let Ok((link, peer, session, early)) = opened else {
+            return;
+        };
+        self.serve(link, peer, session, early);
+    }
+
+    /// Tries `addresses` in order, as the client, until a connection opens.
+    fn open_client(
+        &self,
+        addresses: &[SocketAddr],
+        config: &Arc<ClientConfig>,
+        expected: Option<Key>,
+    ) -> io::Result<Opened> {
+        let mut last = io::Error::from(io::ErrorKind::AddrNotAvailable);
+        for address in addresses {
+            let deadline = Instant::now().checked_add(self.timing.open);
+            let tried = TcpStream::connect_timeout(address, self.timing.open).and_then(|tcp| {
+                let tls = ClientConnection::new(Arc::clone(config), tls::server_name(address.ip()))
+                    .map_err(io::Error::other)?;
+                self.open(
+                    Link {
+                        tcp,
+                        tls: tls.into(),
+                    },
+                    Role::Client,
+                    None,
+                    expected,
+                    deadline,
+                )
+            });
+            match tried {
+                Ok(opened) => return Ok(opened),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    /// The opening of a connection (`spec/transports.md`, sections 4.3 to 4.6): the TLS
+    /// handshake, the check of `axt/1`, and the `HELLO` of both ends, before `deadline`.
+    /// Gives the link, the session and the events after the other end's `HELLO`.
+    fn open(
+        &self,
+        mut link: Link,
+        role: Role,
+        own_certificate: Option<[u8; 32]>,
+        expected: Option<Key>,
+        deadline: Option<Instant>,
+    ) -> io::Result<Opened> {
+        let late = || deadline.is_none_or(|d| Instant::now() >= d);
+        link.tcp.set_read_timeout(Some(self.timing.tick))?;
+        link.tcp.set_write_timeout(Some(self.timing.idle))?;
+        link.tcp.set_nodelay(true)?;
+        let failed = |link: Link, why: &str| {
+            link.close();
+            io::Error::other(why.to_owned())
+        };
+        while link.tls.is_handshaking() {
+            if late() {
+                return Err(failed(link, "the TLS handshake took too long"));
+            }
+            if let Err(e) = link.flush().and_then(|()| link.read().map(|_| ())) {
+                return Err(failed(link, &e.to_string()));
+            }
+        }
+        link.flush()?;
+        if link.tls.alpn_protocol() != Some(tls::ALPN) {
+            return Err(failed(link, "axt/1 was not selected"));
+        }
+        let certificate = match own_certificate {
+            Some(own) => own,
+            None => match link.tls.peer_certificates().and_then(<[_]>::first) {
+                Some(first) => Sha256::digest(first.as_ref()).into(),
+                None => return Err(failed(link, "the server sent no certificate")),
+            },
+        };
+        let hello = lock(&self.node).hello(role, &certificate);
+        link.frame(&hello)?;
+        let mut session = Session::new(role, certificate, expected);
+        loop {
+            if late() {
+                return Err(failed(link, "the HELLO took too long"));
+            }
+            let plain = match link.read() {
+                Ok(Some(plain)) => plain,
+                Ok(None) => continue,
+                Err(e) => return Err(failed(link, &e.to_string())),
+            };
+            let mut events = session.receive(&plain).into_iter();
+            match events.next() {
+                None => {}
+                Some(local::Event::Open(peer)) => {
+                    return Ok((link, peer, session, events.collect()));
+                }
+                // A HELLO that fails closes without any further frame.
+                Some(_) => return Err(failed(link, "the HELLO failed")),
+            }
+        }
+    }
+
+    /// Serves an open connection until it ends.
+    fn serve(&mut self, mut link: Link, peer: Key, mut session: Session, early: Vec<local::Event>) {
+        match self.begin(peer) {
+            Ok(true) => {}
+            Ok(false) => {
+                link.close();
+                return;
+            }
+            Err(e) => {
+                self.event(ConnectionEvent::Failed {
+                    message: e.to_string(),
+                });
+                link.close();
+                return;
+            }
+        }
+        let mut last_sent = Instant::now();
+        let mut last_received = Instant::now();
+        let opened = Instant::now();
+        let mut pending: VecDeque<local::Event> = early.into();
+        let end = loop {
+            // What the other end sent.
+            let mut ending = None;
+            while let Some(event) = pending.pop_front() {
+                last_received = Instant::now();
+                ending = self.on_frame(event);
+                if ending.is_some() {
+                    break;
+                }
+            }
+            if let Some(end) = ending {
+                break end;
+            }
+            self.replay_held();
+            self.after_messages();
+            // What this end sends.
+            let (outgoing, close) = {
+                let mut inner = lock(&self.inner);
+                (std::mem::take(&mut inner.outgoing), inner.close)
+            };
+            let mut failed = false;
+            for message in outgoing {
+                failed |= link.frame(&message_frame(&message)).is_err();
+                last_sent = Instant::now();
+            }
+            if failed {
+                break End::Gone;
+            }
+            if close {
+                break End::Close;
+            }
+            let now = Instant::now();
+            if now.duration_since(last_sent) >= self.timing.ping {
+                if link.frame(&local::header(3, 0)).is_err() {
+                    break End::Gone;
+                }
+                last_sent = now;
+            }
+            if now.duration_since(last_received) >= self.timing.idle {
+                break End::Close;
+            }
+            let manifest_in = lock(&self.inner)
+                .live
+                .as_ref()
+                .is_some_and(LiveApp::has_peer_manifest);
+            if !manifest_in && now.duration_since(opened) >= self.timing.manifest {
+                break End::Close;
+            }
+            match link.read() {
+                Ok(Some(plain)) => pending.extend(session.receive(&plain)),
+                Ok(None) => {}
+                Err(_) => {
+                    // The other end closed or the network failed; a frame cut short is
+                    // discarded.
+                    session.end();
+                    break End::Gone;
+                }
+            }
+        };
+        match end {
+            End::Close => {
+                // The acknowledgements it owes go out before it closes.
+                let owed = lock(&self.inner)
+                    .live
+                    .as_mut()
+                    .and_then(|live| live.flush_acks().ok())
+                    .map(|(_, sent)| sent)
+                    .unwrap_or_default();
+                for message in owed {
+                    if link.frame(&message_frame(&message)).is_err() {
+                        break;
+                    }
+                }
+                link.close();
+            }
+            End::Gone => link.close(),
+        }
+    }
+
+    /// The beginning of an open connection with `peer`: the app of the connection,
+    /// whether its key is accepted, and the app's own `MANIFEST`. `false` for the key of
+    /// a removed or refused key, whose messages are rejected without a report
+    /// (`spec/keys.md`, sections 3.3 and 3.4): the connection closes.
+    fn begin(&mut self, peer: Key) -> Result<bool, Error> {
+        let mut node = lock(&self.node);
+        let mut state = node.key_state(&peer)?;
+        match state {
+            KeyState::Removed | KeyState::Refused => return Ok(false),
+            // The scan of the code is the user's confirmation of the key.
+            KeyState::Unknown if self.expected == Some(peer) => {
+                node.accept_sender(peer)?;
+                state = KeyState::Current;
+            }
+            KeyState::Unknown | KeyState::Current => {}
+        }
+        let live = node.live_app(peer)?;
+        let manifest = live.manifest_message()?;
+        let mut inner = lock(&self.inner);
+        inner.peer = Some(peer);
+        inner.accepted = state == KeyState::Current;
+        inner.outgoing.push_back(manifest);
+        inner.live = Some(live);
+        drop(inner);
+        drop(node);
+        self.event(ConnectionEvent::Opened { key: peer });
+        Ok(true)
+    }
+
+    /// Acts on one frame of the other end; `Some` when the connection ends.
+    fn on_frame(&mut self, event: local::Event) -> Option<End> {
+        match event {
+            local::Event::Open(_) | local::Event::Ping => None,
+            local::Event::Close => Some(End::Close),
+            local::Event::TooLarge(hash) => {
+                let mut inner = lock(&self.inner);
+                let reply = inner.live.as_ref().and_then(|l| l.too_large(hash).ok());
+                inner.outgoing.extend(reply.flatten());
+                None
+            }
+            local::Event::Message(message) => self.on_message(&message),
+        }
+    }
+
+    /// Processes one message of the other app.
+    fn on_message(&mut self, message: &[u8]) -> Option<End> {
+        let kind = envelope::decode_message(message).ok().map(|e| e.kind);
+        let mut node = lock(&self.node);
+        let mut inner = lock(&self.inner);
+        let peer = inner.peer;
+        let Inner {
+            live,
+            accepted,
+            held,
+            outgoing,
+            ..
+        } = &mut *inner;
+        let live = live.as_mut()?;
+        let before_key = matches!(
+            kind,
+            Some(
+                Kind::Manifest
+                    | Kind::DeviceAdd
+                    | Kind::DeviceRemove
+                    | Kind::DeviceJoin
+                    | Kind::Error
+            )
+        );
+        if !*accepted && !before_key {
+            // Kept until the user accepts the key (spec/keys.md, section 3.2).
+            held.push(message.to_vec());
+            return None;
+        }
+        if *accepted
+            && matches!(kind, Some(Kind::DeviceAdd | Kind::DeviceRemove))
+            && let Err(e) = node.live_chain(message)
+        {
+            drop(inner);
+            drop(node);
+            self.event(ConnectionEvent::Failed {
+                message: e.to_string(),
+            });
+            return Some(End::Close);
+        }
+        match node.live_message(live, message, &mut self.callbacks) {
+            Ok(received) => {
+                outgoing.extend(received.replies);
+                if received.close {
+                    return Some(End::Close);
+                }
+            }
+            Err(e) => {
+                drop(inner);
+                drop(node);
+                self.event(ConnectionEvent::Failed {
+                    message: e.to_string(),
+                });
+                return Some(End::Close);
+            }
+        }
+        if kind == Some(Kind::Manifest) && !*accepted && !self.asked {
+            self.asked = true;
+            let app_name = live.peer_app_name();
+            drop(inner);
+            drop(node);
+            if let Some(key) = peer {
+                self.event(ConnectionEvent::KeyUnknown {
+                    key,
+                    short_fingerprint: short_fingerprint(&key),
+                    app_name,
+                });
+            }
+        }
+        None
+    }
+
+    /// Processes the messages kept while the key was not accepted, once it is.
+    fn replay_held(&mut self) {
+        let held = {
+            let mut inner = lock(&self.inner);
+            if !inner.accepted {
+                return;
+            }
+            std::mem::take(&mut inner.held)
+        };
+        for message in held {
+            if self.on_message(&message).is_some() {
+                lock(&self.inner).close = true;
+                return;
+            }
+        }
+    }
+
+    /// After the messages of a read: the acknowledgements owed, which go out at once,
+    /// well within `protocol.ack_wait`, and the events of the app of the connection.
+    fn after_messages(&mut self) {
+        let mut events = Vec::new();
+        {
+            let mut inner = lock(&self.inner);
+            let accepted = inner.accepted;
+            let Inner { live, outgoing, .. } = &mut *inner;
+            let Some(live) = live.as_mut() else {
+                return;
+            };
+            if live.owes_acks()
+                && let Ok((_, sent)) = live.flush_acks()
+            {
+                outgoing.extend(sent);
+            }
+            if accepted && live.has_peer_manifest() && !self.ready {
+                self.ready = true;
+                events.push(ConnectionEvent::Ready);
+            }
+            for (offer_id, types) in live.take_waiting() {
+                events.push(ConnectionEvent::OfferWaiting { offer_id, types });
+            }
+            for (type_name, accepted) in live.take_answered() {
+                events.push(ConnectionEvent::Answered {
+                    type_name,
+                    accepted,
+                });
+            }
+            for (id, version, outcome) in live.take_acked() {
+                events.push(ConnectionEvent::Acknowledged {
+                    id,
+                    version,
+                    outcome,
+                });
+            }
+            let errors = live.errors();
+            for code in errors.iter().skip(self.errors_seen) {
+                events.push(ConnectionEvent::ErrorReceived { code: code.clone() });
+            }
+            self.errors_seen = errors.len();
+        }
+        for event in events {
+            self.event(event);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

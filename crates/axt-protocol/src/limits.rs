@@ -63,15 +63,23 @@ pub(crate) const TRANSPORTS_QR_TEXT: usize = 696;
 pub(crate) const PROTOCOL_ERROR_FIELD: usize = 1024;
 /// `protocol.offer_types`: the most entries of `types` in one `OFFER`, `ACCEPT` or
 /// `DECLINE`.
-#[cfg(feature = "conformance")]
 pub(crate) const PROTOCOL_OFFER_TYPES: usize = 256;
 /// `protocol.ack_records`: the most entries of `records` in one `ACK`.
-#[cfg(feature = "conformance")]
 pub(crate) const PROTOCOL_ACK_RECORDS: usize = 4096;
 /// `protocol.error_record_id`: the most bytes of the id of the reported message's record
 /// up to which an `ERROR` carries `record`.
-#[cfg(feature = "conformance")]
 pub(crate) const PROTOCOL_ERROR_RECORD_ID: usize = 64;
+/// `protocol.manifest_wait`: the seconds an app waits for the other app's valid
+/// `MANIFEST` after a live connection opens.
+pub(crate) const PROTOCOL_MANIFEST_WAIT: u64 = 30;
+/// `transports.open_wait`: the seconds within which a live connection opens.
+pub(crate) const TRANSPORTS_OPEN_WAIT: u64 = 10;
+/// `transports.ping_interval`: the seconds without a sent frame after which an app sends
+/// a `PING`.
+pub(crate) const TRANSPORTS_PING_INTERVAL: u64 = 30;
+/// `transports.idle_wait`: the seconds without a received frame after which an app closes
+/// a live connection.
+pub(crate) const TRANSPORTS_IDLE_WAIT: u64 = 90;
 /// `sync.change_fields`: the most entries of `fields` in one `CHANGE`.
 #[cfg(feature = "conformance")]
 pub(crate) const SYNC_CHANGE_FIELDS: usize = 4096;
@@ -177,6 +185,13 @@ mod tests {
             ("transports.qr_payload", TRANSPORTS_QR_PAYLOAD as u64),
             ("transports.qr_text", TRANSPORTS_QR_TEXT as u64),
             ("protocol.error_field", PROTOCOL_ERROR_FIELD as u64),
+            ("protocol.offer_types", PROTOCOL_OFFER_TYPES as u64),
+            ("protocol.ack_records", PROTOCOL_ACK_RECORDS as u64),
+            ("protocol.error_record_id", PROTOCOL_ERROR_RECORD_ID as u64),
+            ("protocol.manifest_wait", PROTOCOL_MANIFEST_WAIT),
+            ("transports.open_wait", TRANSPORTS_OPEN_WAIT),
+            ("transports.ping_interval", TRANSPORTS_PING_INTERVAL),
+            ("transports.idle_wait", TRANSPORTS_IDLE_WAIT),
             ("fields.depth", FIELDS_DEPTH as u64),
             ("fields.long_default", FIELDS_LONG_DEFAULT),
             ("fields.relations", FIELDS_RELATIONS as u64),
@@ -210,12 +225,6 @@ mod tests {
         let json: serde_json::Value =
             serde_json::from_str(include_str!("../schemas/limits.json")).unwrap();
         let limit = |name: &str| json["limits"][name]["value"].as_u64().unwrap();
-        assert_eq!(limit("protocol.offer_types"), PROTOCOL_OFFER_TYPES as u64);
-        assert_eq!(limit("protocol.ack_records"), PROTOCOL_ACK_RECORDS as u64);
-        assert_eq!(
-            limit("protocol.error_record_id"),
-            PROTOCOL_ERROR_RECORD_ID as u64
-        );
         for (name, value) in [
             ("shares.proposal_fields", SHARES_PROPOSAL_FIELDS),
             ("shares.proposal_field_name", SHARES_PROPOSAL_FIELD_NAME),

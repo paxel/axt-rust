@@ -8,6 +8,7 @@ extern crate self as axt_protocol;
 
 mod avro;
 mod bricks;
+pub mod connection;
 mod container;
 mod device_sets;
 mod ed25519;
@@ -25,9 +26,7 @@ mod iregexp;
 pub mod keys;
 mod limits;
 mod links;
-#[cfg(feature = "conformance")]
 mod live_session;
-#[cfg(any(test, feature = "conformance"))]
 mod local;
 mod manifest;
 mod node;
@@ -49,6 +48,7 @@ mod siblings;
 mod signing;
 mod sync;
 mod time_values;
+mod tls;
 pub mod type_description;
 pub mod value;
 #[cfg(feature = "conformance")]
@@ -58,6 +58,7 @@ mod zone_rules;
 #[doc(hidden)]
 pub mod conformance;
 
+pub use connection::{Callbacks, Connection, ConnectionEvent, Listener};
 pub use envelope::{
     Envelope, Kind, MAX_MESSAGE_BYTES, RecordRef, decode_body, decode_message, encode_message,
 };

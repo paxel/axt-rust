@@ -1,0 +1,283 @@
+//! Two apps in one process, connected on 127.0.0.1.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use super::*;
+use crate::device_sets::fixtures::TestKey;
+use crate::node::tests::{MemoryStore, manifest, memo, memo_value, open};
+use crate::node::{OutgoingRecord, RecordChangeKind};
+
+const ID: &str = "3f2c8a5e-9b1d-4c7e-8a6f-2d4b5c6e7f80";
+
+/// Times short enough for a test.
+const FAST: Timing = Timing {
+    open: Duration::from_secs(5),
+    manifest: Duration::from_secs(5),
+    ping: Duration::from_millis(100),
+    idle: Duration::from_millis(400),
+    tick: Duration::from_millis(10),
+};
+
+type Node = Arc<Mutex<AxtNode<MemoryStore>>>;
+
+/// The records the app got through `on_record`.
+type Got = Arc<Mutex<Vec<RecordChange>>>;
+
+fn callbacks(got: &Got) -> Callbacks<MemoryStore> {
+    let got = Arc::clone(got);
+    Callbacks {
+        on_record: Box::new(move |_, change| {
+            got.lock().unwrap().push(change);
+            Ok(())
+        }),
+        current_value: Box::new(|_, _, _| Ok(None)),
+    }
+}
+
+/// The next event that `wanted` takes, skipping the others.
+fn wait_for<T>(
+    connection: &Connection<MemoryStore>,
+    mut wanted: impl FnMut(&ConnectionEvent) -> Option<T>,
+) -> T {
+    loop {
+        let event = connection
+            .next_event_within(Duration::from_secs(10))
+            .expect("an event in time");
+        if let Some(found) = wanted(&event) {
+            return found;
+        }
+        assert!(
+            !matches!(event, ConnectionEvent::Closed),
+            "closed while waiting"
+        );
+    }
+}
+
+fn closed(connection: &Connection<MemoryStore>) {
+    wait_for(connection, |e| {
+        matches!(e, ConnectionEvent::Closed).then_some(())
+    });
+    assert!(connection.next_event().is_none());
+    assert!(connection.is_closed());
+}
+
+fn nodes() -> (Node, Node) {
+    let sender = open("node a", manifest("Sender", &[]), Vec::new());
+    let receiver = open(
+        "node b",
+        manifest("Receiver", &["org.example.Memo"]),
+        vec![memo()],
+    );
+    (Arc::new(Mutex::new(sender)), Arc::new(Mutex::new(receiver)))
+}
+
+#[test]
+fn two_apps_exchange_a_record_on_the_local_network() {
+    let (a, b) = nodes();
+    a.lock()
+        .unwrap()
+        .create(ID, &memo(), &memo_value("milk", "two"))
+        .unwrap();
+    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", FAST).unwrap();
+    let address = listener.local_addr().unwrap();
+    let b_key = TestKey::named("node b").public;
+    let a_key = TestKey::named("node a").public;
+    let a_got = Got::default();
+    let b_got = Got::default();
+
+    // A scanned B's code: B's key is expected, and accepted by the scan.
+    let to_b = AxtNode::connect_with(&a, &[address], Some(b_key), callbacks(&a_got), FAST).unwrap();
+    let from_a = listener.accept(callbacks(&b_got)).unwrap();
+
+    let opened = |e: &ConnectionEvent| match e {
+        ConnectionEvent::Opened { key } => Some(*key),
+        _ => None,
+    };
+    assert_eq!(wait_for(&to_b, opened), b_key);
+    assert_eq!(wait_for(&from_a, opened), a_key);
+
+    // B meets A as a first contact, and its user accepts A's key.
+    let (key, name) = wait_for(&from_a, |e| match e {
+        ConnectionEvent::KeyUnknown { key, app_name, .. } => Some((*key, app_name.clone())),
+        _ => None,
+    });
+    assert_eq!((key, name.as_deref()), (a_key, Some("Sender")));
+    from_a.accept_key().unwrap();
+    wait_for(&from_a, |e| {
+        matches!(e, ConnectionEvent::Ready).then_some(())
+    });
+    wait_for(&to_b, |e| matches!(e, ConnectionEvent::Ready).then_some(()));
+    assert_eq!(to_b.peer_key(), Some(b_key));
+
+    // A record of a type without an accepted offer is not sent.
+    let memo = memo();
+    let record = [OutgoingRecord::new(ID, &memo, memo_value("milk", "two"))];
+    assert_eq!(
+        to_b.send(&record).unwrap_err().code(),
+        Some(crate::ErrorCode::NotAccepted)
+    );
+
+    // A offers its type, B's user accepts it, and A sends the record.
+    let offer_id = to_b.offer(&[(&memo, 1)]).unwrap();
+    let (offered, types) = wait_for(&from_a, |e| match e {
+        ConnectionEvent::OfferWaiting { offer_id, types } => {
+            Some((offer_id.clone(), types.clone()))
+        }
+        _ => None,
+    });
+    assert_eq!(offered, offer_id);
+    assert_eq!(types.len(), 1);
+    assert_eq!(types[0].name(), "org.example.Memo");
+    from_a
+        .answer_offer(&offer_id, &["org.example.Memo"])
+        .unwrap();
+    let answered = wait_for(&to_b, |e| match e {
+        ConnectionEvent::Answered {
+            type_name,
+            accepted,
+        } => Some((type_name.clone(), *accepted)),
+        _ => None,
+    });
+    assert_eq!(answered, ("org.example.Memo".to_owned(), true));
+    to_b.send(&record).unwrap();
+
+    // The record reaches B through on_record, inside its store's transaction, and A
+    // gets the acknowledgement.
+    let (id, outcome) = wait_for(&to_b, |e| match e {
+        ConnectionEvent::Acknowledged { id, outcome, .. } => Some((id.clone(), *outcome)),
+        _ => None,
+    });
+    assert_eq!((id.as_str(), outcome), (ID, Outcome::Applied));
+    let got = b_got.lock().unwrap().clone();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].id, ID);
+    assert_eq!(got[0].kind, RecordChangeKind::Changed);
+    assert_eq!(got[0].type_name.as_deref(), Some("org.example.Memo"));
+    assert_eq!(got[0].value, Some(memo_value("milk", "two")));
+    assert!(a_got.lock().unwrap().is_empty());
+    // B keeps A as a known sender and the record as A's.
+    let b_node = b.lock().unwrap();
+    let store = &b_node.store().data;
+    assert!(store.contains_key(&format!("sender/{}", crate::value::hex(&a_key))));
+    assert!(store.contains_key(&format!("record/{}/{ID}", crate::value::hex(&a_key))));
+    drop(b_node);
+
+    to_b.close();
+    closed(&to_b);
+    closed(&from_a);
+}
+
+#[test]
+fn a_connection_stays_open_by_its_pings_and_closes_when_the_other_end_goes() {
+    let (a, b) = nodes();
+    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", FAST).unwrap();
+    let address = listener.local_addr().unwrap();
+    let b_key = TestKey::named("node b").public;
+    let got = Got::default();
+    let to_b = AxtNode::connect_with(&a, &[address], Some(b_key), callbacks(&got), FAST).unwrap();
+    let from_a = listener.accept(callbacks(&got)).unwrap();
+    wait_for(&to_b, |e| matches!(e, ConnectionEvent::Ready).then_some(()));
+    // Three times the idle wait, kept open by PING frames alone.
+    std::thread::sleep(FAST.idle * 3);
+    assert!(!to_b.is_closed());
+    assert!(!from_a.is_closed());
+    from_a.close();
+    closed(&from_a);
+    closed(&to_b);
+}
+
+#[test]
+fn a_client_closes_when_the_server_has_another_key_than_the_code() {
+    let (a, b) = nodes();
+    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", FAST).unwrap();
+    let address = listener.local_addr().unwrap();
+    let got = Got::default();
+    let to_b = AxtNode::connect_with(&a, &[address], Some([7; 32]), callbacks(&got), FAST).unwrap();
+    let from_a = listener.accept(callbacks(&got)).unwrap();
+    // The client does not open: it closes without a further frame. The server, which
+    // verified the client's HELLO, sees the end.
+    let first = to_b.next_event_within(Duration::from_secs(10)).unwrap();
+    assert!(matches!(first, ConnectionEvent::Closed), "{first:?}");
+    closed(&from_a);
+}
+
+#[test]
+fn a_client_tries_the_addresses_in_order() {
+    let (a, b) = nodes();
+    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", FAST).unwrap();
+    // A port with no listener: the bound and dropped one.
+    let nowhere = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let got = Got::default();
+    let to_b = AxtNode::connect_with(&a, &[nowhere, address], None, callbacks(&got), FAST).unwrap();
+    let _from_a = listener.accept(callbacks(&got)).unwrap();
+    let key = wait_for(&to_b, |e| match e {
+        ConnectionEvent::Opened { key } => Some(*key),
+        _ => None,
+    });
+    assert_eq!(key, TestKey::named("node b").public);
+    // Without a code, the client meets the server's key as a first contact too.
+    wait_for(&to_b, |e| {
+        matches!(e, ConnectionEvent::KeyUnknown { .. }).then_some(())
+    });
+}
+
+/// A TLS client of its own configuration against the listener: the plaintext it gets
+/// before the end.
+fn raw_client(alpn: Vec<Vec<u8>>) -> Vec<u8> {
+    let (_, b) = nodes();
+    let timing = Timing {
+        open: Duration::from_secs(1),
+        ..FAST
+    };
+    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", timing).unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut config = (*tls::client_config().unwrap()).clone();
+    config.alpn_protocols = alpn;
+    let mut tcp = TcpStream::connect(address).unwrap();
+    let got = Got::default();
+    let server = listener.accept(callbacks(&got)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut client =
+        ClientConnection::new(Arc::new(config), tls::server_name(address.ip())).unwrap();
+    let mut stream = rustls::Stream::new(&mut client, &mut tcp);
+    let mut plain = Vec::new();
+    // The handshake may fail, or complete and be closed at once.
+    let _ = stream.write_all(&[]);
+    let _ = stream.read_to_end(&mut plain);
+    let first = server.next_event_within(Duration::from_secs(10)).unwrap();
+    assert!(matches!(first, ConnectionEvent::Closed), "{first:?}");
+    plain
+}
+
+#[test]
+fn a_server_closes_a_connection_without_axt_1() {
+    // No ALPN: the handshake completes, and the server closes before its HELLO.
+    assert!(raw_client(Vec::new()).is_empty());
+    // Another protocol: the handshake fails.
+    assert!(raw_client(vec![b"h2".to_vec()]).is_empty());
+    // With axt/1 the server sends its HELLO.
+    let plain = raw_client(vec![tls::ALPN.to_vec()]);
+    assert_eq!(plain.first(), Some(&1));
+}
+
+#[test]
+fn a_silent_client_is_closed_after_the_open_wait() {
+    let (_, b) = nodes();
+    let timing = Timing {
+        open: Duration::from_millis(200),
+        ..FAST
+    };
+    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", timing).unwrap();
+    let _tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let got = Got::default();
+    let server = listener.accept(callbacks(&got)).unwrap();
+    let first = server.next_event_within(Duration::from_secs(10)).unwrap();
+    assert!(matches!(first, ConnectionEvent::Closed), "{first:?}");
+}
