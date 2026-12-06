@@ -1,13 +1,17 @@
 //! What a device of a set shows of a record received from another app, from the
 //! sender's layer and the owner's layer (AXT `spec/sync.md`, sections 21.1, 22.1, 25.7
-//! and 25.9). Only the conformance adapter asks for it so far.
+//! and 25.9). The library uses its keep and the bytes of a list; the conformance adapter asks for the rest.
 
+#[cfg(feature = "conformance")]
 use std::collections::{BTreeMap, HashMap};
 
 use crate::device_sets::Key;
+#[cfg(feature = "conformance")]
 use crate::records::{ElementKey, element_lists_of, set_field};
 use crate::schema::Schema;
+#[cfg(feature = "conformance")]
 use crate::schemas::axt_schema;
+#[cfg(feature = "conformance")]
 use crate::sync::{FieldState, SchemaPrint, State};
 use crate::value::Value;
 
@@ -33,6 +37,7 @@ impl Keep {
 }
 
 /// The owner's layer of a received record: a state with its keep.
+#[cfg(feature = "conformance")]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Layer {
     pub(crate) state: State,
@@ -41,6 +46,7 @@ pub(crate) struct Layer {
 
 /// The values of a record message: the bytes of each top-level field and the
 /// fingerprint of their writer schema.
+#[cfg(feature = "conformance")]
 #[derive(Debug, Clone)]
 pub(crate) struct Body {
     pub(crate) values: BTreeMap<String, Vec<u8>>,
@@ -48,6 +54,7 @@ pub(crate) struct Body {
 }
 
 /// The sender's layer of a received record.
+#[cfg(feature = "conformance")]
 #[derive(Debug, Clone)]
 pub(crate) enum SenderLayer {
     /// It ends in a `DATA`.
@@ -57,6 +64,7 @@ pub(crate) enum SenderLayer {
 }
 
 /// What a device shows of a received record (section 22.1).
+#[cfg(feature = "conformance")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Shown {
     None,
@@ -66,6 +74,7 @@ pub(crate) enum Shown {
     Kept,
 }
 
+#[cfg(feature = "conformance")]
 impl Shown {
     pub(crate) const fn code(self) -> &'static str {
         match self {
@@ -79,6 +88,7 @@ impl Shown {
 }
 
 /// The value of a field that a device shows, and the layer it comes from.
+#[cfg(feature = "conformance")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ShownField {
     pub(crate) value: Vec<u8>,
@@ -89,6 +99,7 @@ pub(crate) struct ShownField {
 
 /// The schemas a device holds: every writer schema by its fingerprint, and its own
 /// schema of each extension type it knows by full name.
+#[cfg(feature = "conformance")]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Held {
     pub(crate) writers: HashMap<SchemaPrint, Schema>,
@@ -97,6 +108,7 @@ pub(crate) struct Held {
 
 /// The record a device shows from the two layers alone, by the rules 0 to 3b of section
 /// 22.1, and for each field that has a value its bytes, their schema and their layer.
+#[cfg(feature = "conformance")]
 pub(crate) fn shown(
     sender: Option<&SenderLayer>,
     layer: Option<&Layer>,
@@ -169,6 +181,7 @@ pub(crate) fn shown(
 }
 
 /// A zig-zag varint `long` at the start of `bytes`, and the bytes after it.
+#[cfg(feature = "conformance")]
 fn long(bytes: &[u8]) -> Option<(i64, &[u8])> {
     let mut value: u64 = 0;
     for (i, b) in bytes.iter().enumerate() {
@@ -185,6 +198,7 @@ fn long(bytes: &[u8]) -> Option<(i64, &[u8])> {
 
 /// The keys and the items' bytes of the elements of `value`, a list merged per element
 /// of `field` of `writer`, cut out of it in their order (section 25.6).
+#[cfg(feature = "conformance")]
 pub(crate) fn split_value(
     writer: &Schema,
     field: &str,
@@ -253,6 +267,7 @@ pub(crate) fn order_of(bytes: &[u8]) -> Vec<String> {
 
 /// Whether the owner's element part of `key` is a copy (section 25.7): a part within it
 /// has its stamp and its device key.
+#[cfg(feature = "conformance")]
 fn is_copy(own: &BTreeMap<&str, &FieldState>, field: &str, key: &str) -> bool {
     let element = format!("{field}/{key}");
     let prefix = format!("{element}/");
@@ -266,10 +281,12 @@ fn is_copy(own: &BTreeMap<&str, &FieldState>, field: &str, key: &str) -> bool {
 }
 
 /// The bytes of the items of a list.
+#[cfg(feature = "conformance")]
 type Items = Vec<Vec<u8>>;
 
 /// The sender's elements of the list `field` of `value` and those the device shows with
 /// the owner's parts over them (section 25.7), as the items' bytes.
+#[cfg(feature = "conformance")]
 fn owner_elements(
     writer: &Schema,
     field: &str,
@@ -334,6 +351,7 @@ fn owner_elements(
 
 /// The element `item` of `key` in the list `field`, an extension composed with the
 /// owner's parts within it (section 25.9), or as it is.
+#[cfg(feature = "conformance")]
 fn element_within(
     field: &str,
     key: &str,
@@ -366,6 +384,7 @@ fn element_within(
 /// The extension `item` with the values of the parts `on_top` in the place of their
 /// fields, encoded with the device's own schema of the extension's type; `None` for an
 /// extension of a type the device does not know.
+#[cfg(feature = "conformance")]
 pub(crate) fn within_extension(
     item: &[u8],
     on_top: &[(&str, &FieldState)],
@@ -413,7 +432,7 @@ pub(crate) fn within_extension(
         .ok()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "conformance"))]
 mod tests {
     use super::*;
 

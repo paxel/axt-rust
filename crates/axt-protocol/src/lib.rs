@@ -12,7 +12,6 @@ pub mod connection;
 mod container;
 mod device_sets;
 mod ed25519;
-#[cfg(feature = "conformance")]
 mod element_parts;
 pub mod envelope;
 pub mod error;
@@ -41,9 +40,7 @@ pub mod schemas;
 mod sealing;
 #[cfg(feature = "conformance")]
 mod shares;
-#[cfg(feature = "conformance")]
 mod shown;
-#[cfg(feature = "conformance")]
 mod siblings;
 mod signing;
 mod sync;

@@ -83,7 +83,6 @@ pub(crate) fn decode_record(
 ///
 /// `UNDECODABLE` for a value deeper than `types.data_depth`, and `VALUE_INVALID` for a
 /// time value, a relation or an extension that is not valid.
-#[cfg(feature = "conformance")]
 pub(crate) fn check_value(
     schema: &Schema,
     value: &Value,

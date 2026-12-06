@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 
 use super::{
     AxtNode, OutgoingRecord, RecordChange, RecordChangeKind, Signer, Store, axt_body, index,
-    load_held, load_own_set, load_own_state, load_receiver, now_ms, receive_chain_with_own_set,
-    record_messages, revised_manifest, save_held, save_senders,
+    load_held, load_own_set, load_receiver, now_ms, receive_chain_with_own_set, record_messages,
+    revised_manifest, save_held, save_senders,
 };
 use crate::connection::Callbacks;
 use crate::device_sets::{Key, KeyState, KnownSender};
@@ -218,7 +218,7 @@ impl<S: Store> AxtNode<S> {
                     Some((description, _)) => Some(description.name().to_owned()),
                     None => {
                         let id = crate::records::checked_record_key(&record.id)?;
-                        load_own_state(store, &id)?.map(|held| held.type_name)
+                        crate::siblings::read_record(store, &id)?.map(|held| held.type_name)
                     }
                 };
                 if !accepted(type_name.as_deref()) {

@@ -2,6 +2,7 @@
 //! merged per element, and a part within an extension (AXT `spec/sync.md`, sections
 //! 3.1, 8.3, 13.4, 25.2 and 25.9).
 
+#[cfg(feature = "conformance")]
 use std::collections::BTreeMap;
 
 use crate::element_parts::{element_problem, key_text};
@@ -10,6 +11,7 @@ use crate::limits::TYPES_DATA_DEPTH;
 use crate::record_decoder::{check_value, depth, field_path};
 use crate::records::{ElementKey, element_lists_of};
 use crate::schema::Schema;
+#[cfg(feature = "conformance")]
 use crate::shown::split_value;
 use crate::value::Value;
 
@@ -162,6 +164,7 @@ pub(super) fn check_part(kind: &PartKind, name: &str, value: &Value) -> Result<(
 }
 
 /// The order part of the keys `order`.
+#[cfg(feature = "conformance")]
 pub(super) fn order_value(order: &[String]) -> Vec<u8> {
     let keys = Value::Array(order.iter().cloned().map(Value::String).collect());
     order_schema()
@@ -207,6 +210,7 @@ pub(super) fn record_values(
 
 /// The values of the field states of a record whose fields have `values`, as a `DATA`
 /// of `writer` carries them: a list merged per element as its parts (section 25.6).
+#[cfg(feature = "conformance")]
 pub(super) fn record_parts(
     writer: &Schema,
     values: &[(String, Vec<u8>)],

@@ -80,6 +80,21 @@ pub(crate) struct Channel {
     fgone: BTreeSet<Hash>,
 }
 
+impl Channel {
+    /// A channel that has just opened.
+    pub(crate) fn opened() -> Self {
+        Self {
+            open: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether it is open.
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
+    }
+}
+
 /// What a device holds only while it runs: its signing key and its choices, the ids and
 /// random parts it draws, the manifests it passes on in the step, and its channels.
 pub(crate) struct Transient {
@@ -93,6 +108,28 @@ pub(crate) struct Transient {
     pub(crate) now_ms: i64,
     pub(crate) passing: Vec<(Key, Vec<u8>)>,
     pub(crate) channels: BTreeMap<Key, Channel>,
+    /// Whether the device takes new ids and random parts itself.
+    pub(crate) fresh: bool,
+}
+
+impl Transient {
+    /// A device of `seed` that takes its own ids and random parts, at the clock
+    /// `now_ms`, with the channels `channels`.
+    pub(crate) fn live(seed: SigningSeed, now_ms: i64, channels: BTreeMap<Key, Channel>) -> Self {
+        Self {
+            seed,
+            on_delete: OnDelete::Delete,
+            on_withdraw: OnDelete::Delete,
+            offer_ids: VecDeque::new(),
+            request_ids: VecDeque::new(),
+            forward_ids: VecDeque::new(),
+            r: VecDeque::new(),
+            now_ms,
+            passing: Vec::new(),
+            channels,
+            fresh: true,
+        }
+    }
 }
 
 /// `set/device`.
@@ -251,7 +288,23 @@ impl Device {
             now_ms: self.now_ms,
             passing: self.passing,
             channels,
+            fresh: self.fresh,
         }
+    }
+
+    /// Holds the description `d` of a type its user writes with (section 7.3).
+    pub(crate) fn hold_description(&mut self, d: &TypeDescription) {
+        self.schemas
+            .entry(d.fingerprint().0)
+            .or_insert_with(|| d.schema_text().to_owned());
+        self.descriptions
+            .entry(d.schema_text().to_owned())
+            .or_insert_with(|| d.datum().clone());
+    }
+
+    /// What the device holds of the record `id` of the set.
+    pub(crate) fn record(&self, id: &str) -> Option<&Held> {
+        self.records.get(&wire::uuid_key(id)?)
     }
 
     /// The entries the store holds for the device.
@@ -444,6 +497,7 @@ impl Device {
             day: 0,
             now_ms: t.now_ms,
             r: t.r,
+            fresh: t.fresh,
         };
         for prefix in OWNED.iter().chain(&["description/"]) {
             for (key, bytes) in listed(store, prefix)? {
@@ -565,4 +619,31 @@ impl Device {
         }
         Ok(())
     }
+}
+
+/// The key of the record `id`, a record key.
+fn record_entry_key(id: &str) -> String {
+    format!("state/{id}")
+}
+
+/// What the store holds of the record `id` of the set, a record key, or `None`.
+pub(crate) fn read_record<S: Store>(store: &S, id: &str) -> Result<Option<Held>, Error> {
+    let key = record_entry_key(id);
+    match store.read(&key).map_err(Error::store)? {
+        Some(bytes) => Ok(Some(read_as::<RecordEntry>(&key, &bytes)?.held)),
+        None => Ok(None),
+    }
+}
+
+/// Keeps `held` as what the store holds of the record `id` of the set, a record key that
+/// the store holds already.
+pub(crate) fn write_record<S: Store>(store: &mut S, id: &str, held: &Held) -> Result<(), Error> {
+    let key = record_entry_key(id);
+    let bytes = store
+        .read(&key)
+        .map_err(Error::store)?
+        .ok_or_else(|| bad_key(&key))?;
+    let mut entry: RecordEntry = read_as(&key, &bytes)?;
+    entry.held = held.clone();
+    store.write(&key, &bytes_of(&entry)?).map_err(Error::store)
 }

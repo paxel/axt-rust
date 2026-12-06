@@ -2,28 +2,45 @@
 //! section 17.1): taken from the proposer or forwarded by a sibling, shown, answered,
 //! stopped and dropped.
 
+#[cfg(feature = "conformance")]
 use std::collections::BTreeMap;
 
+#[cfg(feature = "conformance")]
 use serde_json::{Value as Json, json};
 
 use crate::device_sets::Key;
-use crate::envelope::{self, Envelope, Kind, RecordRef};
+#[cfg(feature = "conformance")]
+use crate::envelope;
+use crate::envelope::{Envelope, Kind, RecordRef};
 use crate::error::ErrorCode;
 use crate::limits::{SHARES_PROPOSAL_FIELD_NAME, SHARES_PROPOSAL_FIELDS};
+#[cfg(feature = "conformance")]
 use crate::records::element_lists_of;
+#[cfg(feature = "conformance")]
 use crate::schema::Schema;
+#[cfg(feature = "conformance")]
 use crate::sync::{self, Action, SchemaPrint, Stamping};
-use crate::value::{Value, hex};
+use crate::value::Value;
+#[cfg(feature = "conformance")]
+use crate::value::hex;
 
+#[cfg(feature = "conformance")]
 use super::others::Taken;
+#[cfg(feature = "conformance")]
 use super::senders::KeptProposal;
-use super::wire::{self, body_json, message, read_body, sha, uuid_key};
-use super::{Day, Device, Fault, HOLDING_DAYS, Id, Part, Receipt, Ref, Sent, parts, reject};
+use super::wire::{self, read_body, sha, uuid_key};
+#[cfg(feature = "conformance")]
+use super::wire::{body_json, message};
+#[cfg(feature = "conformance")]
+use super::{Day, HOLDING_DAYS, Part, Ref, Sent, parts};
+use super::{Device, Fault, Id, Receipt, reject};
 
 /// How long a device keeps a proposal it does not show, in days.
+#[cfg(feature = "conformance")]
 const PROPOSAL_DAYS: Day = HOLDING_DAYS;
 
 /// The answer of a user to a proposal.
+#[cfg(feature = "conformance")]
 pub(crate) type Answer = String;
 
 /// Why the body of a `PROPOSAL`, decoded, is not valid (`spec/shares.md`, section 13.2).
@@ -55,6 +72,7 @@ fn proposal_problem(d: &Value) -> Option<&'static str> {
 }
 
 /// The envelope and the decoded body of a kept `PROPOSAL`.
+#[cfg(feature = "conformance")]
 fn proposal_of(raw: &[u8]) -> Option<(Envelope, Value)> {
     let envelope = envelope::decode_message(raw).ok()?;
     let d = read_body(Kind::Proposal, &envelope.body)?;
@@ -186,6 +204,7 @@ impl Device {
     }
 
     /// The kept proposals that end, and those shown from now on (section 17.1).
+    #[cfg(feature = "conformance")]
     pub(crate) fn tidy_proposals(&mut self) {
         let serials: Vec<u64> = self.senders.keys().copied().collect();
         for serial in serials {
@@ -221,6 +240,7 @@ impl Device {
 
     /// A `PROPOSAL` that the proposer sent the device itself and that passed the steps 1
     /// to 9 of `spec/shares.md`, section 13.3: step 10.
+    #[cfg(feature = "conformance")]
     pub(super) fn take_proposal(&mut self, m: &[u8], serial: u64) -> Result<(Taken, Sent), Fault> {
         let (envelope, d) =
             proposal_of(m).ok_or_else(|| reject(ErrorCode::InvalidMessage, "no PROPOSAL"))?;
@@ -254,6 +274,7 @@ impl Device {
     }
 
     /// A `PROPOSAL_REPLY` to `to`.
+    #[cfg(feature = "conformance")]
     fn reply(
         &self,
         to: &Key,
@@ -272,6 +293,7 @@ impl Device {
 
     /// The schema with which the value of an entry decodes (`spec/shares.md`, sections
     /// 13.3 and 20.1), if the device can show it.
+    #[cfg(feature = "conformance")]
     fn can_show(&self, type_name: &str, name: &str, print: &SchemaPrint, value: &[u8]) -> bool {
         let schemas: Vec<Schema> = self
             .schemas
@@ -303,6 +325,7 @@ impl Device {
     }
 
     /// The keys that the order part of the list names, in its order.
+    #[cfg(feature = "conformance")]
     fn order(&self, key: Id, field: &str) -> Vec<String> {
         self.records
             .get(&key)
@@ -315,6 +338,7 @@ impl Device {
     /// The user answers on this device a proposal that it shows: the device records the
     /// answer, drops the kept `PROPOSAL`, sends the reply to the key that signed it if
     /// that key is not removed, and for `ACCEPTED` makes the proposed values one change.
+    #[cfg(feature = "conformance")]
     pub(crate) fn answer_proposal(
         &mut self,
         key: &Key,
@@ -471,6 +495,7 @@ impl Device {
 
     /// The app's records come to hold the proposals of the sender as stopped, for the
     /// record with the id or for all records.
+    #[cfg(feature = "conformance")]
     pub(crate) fn stop(&mut self, key: &Key, id: Option<&str>) -> Result<Sent, Fault> {
         let serial = self
             .sender_of(key)
@@ -481,6 +506,7 @@ impl Device {
 
     /// The answer to a proposal reaches the device in the app's own records, from a
     /// sibling: it drops the kept `PROPOSAL` and sends no reply.
+    #[cfg(feature = "conformance")]
     pub(crate) fn answered_proposal(
         &mut self,
         key: &Key,
@@ -503,6 +529,7 @@ impl Device {
 
     /// The app's share records change on the device: the record is shared with the
     /// sender that has the key, or no longer.
+    #[cfg(feature = "conformance")]
     pub(crate) fn share(&mut self, id: &str, key: &Key, shared: bool) -> Result<Sent, Fault> {
         let (Some(serial), Some(record_key)) = (self.sender_of(key), uuid_key(id)) else {
             return Err(reject(
@@ -521,6 +548,7 @@ impl Device {
 
     /// What the app's records hold when the device begins: a record shared with the
     /// sender that has the key, the proposals of a sender stopped, an answer.
+    #[cfg(feature = "conformance")]
     pub(crate) fn begin_shares(
         &mut self,
         shares: &[(String, Key)],
@@ -566,6 +594,7 @@ impl Device {
 
     /// The proposals of the sender that has the key that the device keeps, and the
     /// answers the app's records hold to its proposals.
+    #[cfg(feature = "conformance")]
     pub(crate) fn query_proposals(&self, key: &Key) -> Json {
         let Some(serial) = self.sender_of(key) else {
             return json!({"proposals": [], "answers": []});

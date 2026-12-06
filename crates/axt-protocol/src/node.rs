@@ -11,9 +11,15 @@ use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 
 mod live;
+mod set;
+
+pub(crate) use set::SetLinks;
 
 use crate::container::write_container;
-use crate::device_sets::{DeviceSetReceiver, KeptRecord, Key, KeyState, KnownSender, RecordState};
+use crate::device_sets::{
+    ChangeResult, DeviceChange, DeviceSetReceiver, KeptRecord, Key, KeyState, KnownSender,
+    RecordState,
+};
 use crate::ed25519::{public_key_of, sign};
 use crate::envelope::{Envelope, Kind, RecordRef, encode_message};
 use crate::error::{Error, ErrorCode};
@@ -31,10 +37,9 @@ use crate::records::{
 use crate::relation_index::{HeldRelation, RelationResolver, target_sender};
 use crate::schema::Schema;
 use crate::schemas::{axt_schema, axt_schema_text};
+use crate::siblings::{Held, UserStep, read_record, write_record};
 use crate::signing::{short_fingerprint, signed_bytes_of_live_message};
-use crate::sync::{
-    self, Action, Refused, SchemaPrint, Stamping, State, kept_to_pass, stamp_of, unhex,
-};
+use crate::sync::{Action, Refused, SchemaPrint, State, kept_to_pass, unhex};
 use crate::type_description::TypeDescription;
 use crate::value::{Value, hex};
 
@@ -299,6 +304,8 @@ pub struct AxtNode<S: Store> {
     readers: BTreeMap<String, TypeDescription>,
     policy: RecordPolicy,
     clock: Clock,
+    /// The channels to the devices of the app's own set with a live connection now.
+    set: SetLinks,
 }
 
 impl<S: Store> AxtNode<S> {
@@ -328,6 +335,7 @@ impl<S: Store> AxtNode<S> {
                 .collect(),
             policy: config.policy,
             clock: config.clock,
+            set: SetLinks::default(),
         }
     }
 
@@ -638,30 +646,20 @@ impl<S: Store> AxtNode<S> {
         value: &Value,
     ) -> Result<(), Error> {
         let key = checked_record_key(id)?;
-        let device = self.public_key;
-        let now = now_ms((self.clock)());
-        self.store.transaction(|store| {
-            if load_own_state(store, &key)?.is_some() {
+        self.device_step(|store, device, _| {
+            if device.record(&key).is_some() {
                 return Err(refused(&key, Refused::Held));
             }
             let values = field_values(type_description.schema(), value)?;
             save_description(store, type_description)?;
-            let held = OwnState {
-                type_name: type_description.name().to_owned(),
-                description: type_description.fingerprint().0,
-                state: State::default(),
-                sibling_stamp: None,
-                to_pass: None,
-            };
-            stamp_change(
-                store,
-                &device,
-                now,
-                &key,
-                None,
-                held,
+            device.hold_description(type_description);
+            let step = device.user_step(
+                id,
+                type_description.name(),
                 Action::Create(values),
-            )
+                type_description.fingerprint().0,
+            )?;
+            user_step(&key, step)
         })
     }
 
@@ -679,38 +677,32 @@ impl<S: Store> AxtNode<S> {
     /// for [`AxtNode::create`].
     pub fn change(&mut self, id: &str, new_value: &Value) -> Result<(), Error> {
         let key = checked_record_key(id)?;
-        let device = self.public_key;
-        let now = now_ms((self.clock)());
-        let readers = &self.readers;
-        self.store.transaction(|store| {
-            let held = held_state(store, &key)?;
-            if held.state.deleted() {
+        self.device_step(|store, device, readers| {
+            let held = device
+                .record(&key)
+                .cloned()
+                .ok_or_else(|| refused(&key, Refused::Unknown))?;
+            if held.full.state.deleted() {
                 return Err(refused(&key, Refused::Deleted));
             }
             let writer = match readers.get(&held.type_name) {
                 Some(reader) => reader.clone(),
-                None => load_description(store, &held.description)?,
+                None => load_description(store, &written_with(&held))?,
             };
             let values = field_values(writer.schema(), new_value)?;
-            let changed = changed_values(store, &writer, &held.state, values)?;
+            let changed = changed_values(store, &writer, &held.full.state, values)?;
             if changed.is_empty() {
-                return Ok(());
+                return Ok(((), Vec::new()));
             }
             save_description(store, &writer)?;
-            let state = held.state.clone();
-            let held = OwnState {
-                description: writer.fingerprint().0,
-                ..held
-            };
-            stamp_change(
-                store,
-                &device,
-                now,
-                &key,
-                Some(&state),
-                held,
+            device.hold_description(&writer);
+            let step = device.user_step(
+                id,
+                &held.type_name,
                 Action::Set(changed),
-            )
+                writer.fingerprint().0,
+            )?;
+            user_step(&key, step)
         })
     }
 
@@ -741,12 +733,13 @@ impl<S: Store> AxtNode<S> {
     /// [`AxtNode::delete`] or [`AxtNode::undelete`].
     fn remove(&mut self, id: &str, action: Action) -> Result<(), Error> {
         let key = checked_record_key(id)?;
-        let device = self.public_key;
-        let now = now_ms((self.clock)());
-        self.store.transaction(|store| {
-            let held = held_state(store, &key)?;
-            let state = held.state.clone();
-            stamp_change(store, &device, now, &key, Some(&state), held, action)
+        self.device_step(|_, device, _| {
+            let held = device
+                .record(&key)
+                .cloned()
+                .ok_or_else(|| refused(&key, Refused::Unknown))?;
+            let step = device.user_step(id, &held.type_name, action, written_with(&held))?;
+            user_step(&key, step)
         })
     }
 
@@ -936,9 +929,29 @@ fn load_own_set<S: Store>(store: &S, public_key: &Key) -> Result<KnownSender, Er
     Ok(own)
 }
 
+/// The `DEVICE_ADD` and `DEVICE_REMOVE` messages of the app's own set that the store
+/// keeps at `own_set`, in the order in which they were applied, to be sent on
+/// (`spec/protocol.md`, section 3.1).
+pub(crate) fn own_chain<S: Store>(store: &S) -> Result<Vec<Vec<u8>>, Error> {
+    let Some(json) = read_json(store, "own_set")? else {
+        return Ok(Vec::new());
+    };
+    json.get("chain")
+        .and_then(Json::as_array)
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .map(|m| {
+            m.as_str()
+                .and_then(unhex)
+                .ok_or_else(|| unreadable("own_set"))
+        })
+        .collect()
+}
+
 /// Takes `chain` into `receiver` and the app's own set, which takes part as a sender
-/// (`spec/keys.md`, section 5.5), and saves the own set when the chain changed it; gives
-/// the own set. The receiver's senders are the caller's to save.
+/// (`spec/keys.md`, section 5.5), and saves the own set, with the messages of the chain
+/// that changed it, when the chain changed it; gives the own set. The receiver's
+/// senders are the caller's to save.
 fn receive_chain_with_own_set<S: Store>(
     store: &mut S,
     receiver: &mut DeviceSetReceiver,
@@ -947,7 +960,7 @@ fn receive_chain_with_own_set<S: Store>(
 ) -> Result<KnownSender, Error> {
     let before = load_own_set(store, public_key)?;
     receiver.senders.push(before.clone());
-    receiver.receive_chain(chain);
+    let results = receiver.receive_chain(chain);
     let at = receiver
         .senders
         .iter()
@@ -957,11 +970,25 @@ fn receive_chain_with_own_set<S: Store>(
         None => before.clone(),
     };
     if own.current != before.current || own.removed != before.removed {
+        let of_own = |key: &Key| own.current.contains(key) || own.removed.contains(key);
+        let mut kept = own_chain(store)?;
+        for (message, result) in chain.iter().zip(results) {
+            let applied = result == ChangeResult::Applied
+                && DeviceChange::decode(message)
+                    .is_ok_and(|change| of_own(&change.signer) || of_own(&change.device));
+            if applied && !kept.contains(message) {
+                kept.push(message.clone());
+            }
+        }
         let hexes = |keys: &BTreeSet<Key>| keys.iter().map(|k| hex(k)).collect::<Vec<_>>();
         write_json(
             store,
             "own_set",
-            &json!({"current": hexes(&own.current), "removed": hexes(&own.removed)}),
+            &json!({
+                "current": hexes(&own.current),
+                "removed": hexes(&own.removed),
+                "chain": kept.iter().map(|m| hex(m)).collect::<Vec<_>>(),
+            }),
         )?;
     }
     Ok(own)
@@ -1188,63 +1215,32 @@ fn version_of<S: Store>(
     Ok(version)
 }
 
-/// What the library keeps of a record of the app's own set (`spec/sync.md`, section 3).
-#[derive(Debug, Clone)]
-struct OwnState {
-    /// The full name of the record's type.
-    type_name: String,
-    /// The fingerprint of the type it was last written with, whose description the
-    /// store keeps.
-    description: SchemaPrint,
-    /// Its state: field states, removal and state stamp.
-    state: State,
-    /// The highest state stamp of the record seen from a sibling.
-    sibling_stamp: Option<i64>,
-    /// The version to pass (section 5.3).
-    to_pass: Option<i64>,
-}
-
-/// The key of the state of the own record `id`.
-fn own_state_key(id: &str) -> String {
-    format!("state/{id}")
-}
-
-/// The state of the own record `id`, or `None`.
-fn load_own_state<S: Store>(store: &S, id: &str) -> Result<Option<OwnState>, Error> {
-    let key = own_state_key(id);
-    let Some(json) = read_json(store, &key)? else {
-        return Ok(None);
-    };
-    let read = || {
-        Some(OwnState {
-            type_name: json.get("type")?.as_str()?.to_owned(),
-            description: unhex(json.get("description")?.as_str()?)?.try_into().ok()?,
-            state: State::from_json(json.get("state")?)?,
-            sibling_stamp: json.get("sibling_stamp").and_then(stamp_of),
-            to_pass: json.get("to_pass").and_then(stamp_of),
+/// The fingerprint of the type a record of the set was last written with: the one its
+/// user last wrote it with, or else the schema of its latest field state.
+fn written_with(held: &Held) -> SchemaPrint {
+    held.description
+        .or_else(|| {
+            held.full
+                .state
+                .fields
+                .values()
+                .max_by_key(|f| (f.stamp, f.device))
+                .map(|f| f.schema)
         })
-    };
-    read().map(Some).ok_or_else(|| unreadable(&key))
+        .unwrap_or_default()
 }
 
-/// The state of the own record `id`, which the library must hold.
-fn held_state<S: Store>(store: &S, id: &str) -> Result<OwnState, Error> {
-    load_own_state(store, id)?.ok_or_else(|| refused(id, Refused::Unknown))
-}
-
-/// Keeps the state of the own record `id`.
-fn save_own_state<S: Store>(store: &mut S, id: &str, held: &OwnState) -> Result<(), Error> {
-    write_json(
-        store,
-        &own_state_key(id),
-        &json!({
-            "type": held.type_name,
-            "description": hex(&held.description),
-            "state": held.state.to_json(false),
-            "sibling_stamp": held.sibling_stamp,
-            "to_pass": held.to_pass,
-        }),
-    )
+/// What a step of the app's user to the record `id` comes to: the messages it sends, or
+/// the error of a change the record does not allow or that has no stamps left.
+fn user_step(id: &str, step: UserStep) -> Result<((), Vec<Vec<u8>>), Error> {
+    match step {
+        UserStep::Made(sent) => Ok(((), sent)),
+        UserStep::Refused(why) => Err(refused(id, why)),
+        UserStep::NotMade => Err(Error::axt(
+            ErrorCode::VersionInvalid,
+            "no stamps are left for a change",
+        )),
+    }
 }
 
 /// Keeps the description of a type that field states are written with, by its
@@ -1389,49 +1385,6 @@ fn changed_values<S: Store>(
     Ok(out)
 }
 
-/// Stamps one change of the app's user to the own record `id`, whose state is `state`,
-/// with the clock `now`, and keeps the state the change gives `held`.
-fn stamp_change<S: Store>(
-    store: &mut S,
-    device: &Key,
-    now: i64,
-    id: &str,
-    state: Option<&State>,
-    mut held: OwnState,
-    action: Action,
-) -> Result<(), Error> {
-    let highest = match read_json(store, "stamp")? {
-        None => 0,
-        Some(json) => json.as_i64().ok_or_else(|| unreadable("stamp"))?,
-    };
-    let [a, b, c, d] = random::<4>()?;
-    let stamping = Stamping {
-        now_ms: now,
-        now_ms_state: now,
-        highest,
-        r: [u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d])],
-    };
-    let changed = sync::change(
-        state,
-        device,
-        action,
-        held.description,
-        stamping,
-        held.to_pass,
-    )
-    .map_err(|why| refused(id, why))?;
-    let Some(next) = changed.state.filter(|_| changed.made) else {
-        return Err(Error::axt(
-            ErrorCode::VersionInvalid,
-            "no stamps are left for a change",
-        ));
-    };
-    held.state = next;
-    held.to_pass = changed.to_pass;
-    save_own_state(store, id, &held)?;
-    write_json(store, "stamp", &json!(changed.highest))
-}
-
 /// The app's own key, to sign with.
 struct Signer<'a> {
     seed: &'a SigningSeed,
@@ -1511,7 +1464,7 @@ fn axt_body(name: &str, value: &Value, code: ErrorCode) -> Result<Vec<u8>, Error
 fn differs_from_state<S: Store>(
     store: &S,
     id: &str,
-    held: &OwnState,
+    held: &Held,
     record: Option<&(&TypeDescription, Value)>,
 ) -> Result<(), Error> {
     let mismatch = |why: &str| {
@@ -1520,7 +1473,7 @@ fn differs_from_state<S: Store>(
             format!("{id}: {why} than the library holds for the record"),
         )
     };
-    match (record, held.state.deleted()) {
+    match (record, held.full.state.deleted()) {
         (None, true) => Ok(()),
         (None, false) => Err(mismatch("a deletion of a record that is there, other")),
         (Some(_), true) => Err(mismatch("a value of a deleted record, other")),
@@ -1529,7 +1482,7 @@ fn differs_from_state<S: Store>(
                 return Err(mismatch("another type"));
             }
             let values = field_values(type_description.schema(), value)?;
-            if changed_values(store, type_description, &held.state, values)?.is_empty() {
+            if changed_values(store, type_description, &held.full.state, values)?.is_empty() {
                 Ok(())
             } else {
                 Err(mismatch("another value"))
@@ -1625,12 +1578,12 @@ fn record_messages<'a, S: Store>(
         index(store, &own_name, &id, value, schema)?;
         // A record whose changes the library stamped has its state stamp as its version
         // (sync.md, section 5.1); any other the version of its content.
-        let mut held = load_own_state(store, &id)?;
+        let mut held = read_record(store, &id)?;
         if let Some(held) = &held {
             differs_from_state(store, &record.id, held, record.record.as_ref())?;
         }
         let mut version = match &held {
-            Some(held) => held.state.state_stamp.ok_or_else(|| {
+            Some(held) => held.full.state.state_stamp.ok_or_else(|| {
                 Error::axt(ErrorCode::VersionInvalid, "the record has no state stamp")
             })?,
             None => version_of(store, now, &id, &digest)?,
@@ -1646,9 +1599,9 @@ fn record_messages<'a, S: Store>(
                 version = stamp(store, now)?;
                 match &mut held {
                     Some(held) => {
-                        held.state.state_stamp = Some(version);
+                        held.full.state.state_stamp = Some(version);
                         held.to_pass = kept_to_pass(held.to_pass, Some(version));
-                        save_own_state(store, &id, held)?;
+                        write_record(store, &id, held)?;
                     }
                     None => save_own(store, &id, version, &digest)?,
                 }
@@ -3214,14 +3167,14 @@ pub(crate) mod tests {
         );
     }
 
-    fn own_state(node: &AxtNode<MemoryStore>, id: &str) -> OwnState {
-        load_own_state(node.store(), &id.to_lowercase())
+    fn own_state(node: &AxtNode<MemoryStore>, id: &str) -> crate::siblings::Held {
+        read_record(node.store(), &id.to_lowercase())
             .unwrap()
             .unwrap()
     }
 
-    fn stamp_of_field(held: &OwnState, name: &str) -> i64 {
-        held.state.fields[name].stamp
+    fn stamp_of_field(held: &crate::siblings::Held, name: &str) -> i64 {
+        held.full.state.fields[name].stamp
     }
 
     fn code(result: Result<(), Error>) -> Option<ErrorCode> {
@@ -3236,13 +3189,13 @@ pub(crate) mod tests {
         node.create(&id, &memo, &memo_value("hello", "n")).unwrap();
         let held = own_state(&node, &id);
         assert_eq!(held.type_name, "org.example.Memo");
-        let text = &held.state.fields["text"];
+        let text = &held.full.state.fields["text"];
         assert_eq!(text.device, node.public_key());
         assert_eq!(text.schema, memo.fingerprint().0);
         assert_eq!(text.stamp, stamp_of_field(&held, "note"));
-        let state_stamp = held.state.state_stamp.unwrap();
+        let state_stamp = held.full.state.state_stamp.unwrap();
         assert!(state_stamp > text.stamp);
-        assert!(held.state.removal.is_none());
+        assert!(held.full.state.removal.is_none());
         assert_eq!(
             read_json(node.store(), "stamp").unwrap(),
             Some(json!(state_stamp))
@@ -3270,13 +3223,16 @@ pub(crate) mod tests {
         let before = own_state(&node, &id);
         node.change(&id, &memo_value("hello", "changed")).unwrap();
         let after = own_state(&node, &id);
-        assert_eq!(after.state.fields["text"], before.state.fields["text"]);
+        assert_eq!(
+            after.full.state.fields["text"],
+            before.full.state.fields["text"]
+        );
         let note = stamp_of_field(&after, "note");
-        assert!(note > before.state.state_stamp.unwrap());
-        assert!(after.state.state_stamp.unwrap() > note);
+        assert!(note > before.full.state.state_stamp.unwrap());
+        assert!(after.full.state.state_stamp.unwrap() > note);
         // A value that changes no field takes no stamp.
         node.change(&id, &memo_value("hello", "changed")).unwrap();
-        assert_eq!(own_state(&node, &id).state, after.state);
+        assert_eq!(own_state(&node, &id).full.state, after.full.state);
         assert_eq!(
             code(node.change(&new_record_id().unwrap(), &memo_value("", ""))),
             Some(ErrorCode::RecordIdInvalid)
@@ -3292,7 +3248,7 @@ pub(crate) mod tests {
         assert_eq!(code(node.undelete(&id)), Some(ErrorCode::RecordIdInvalid));
         node.delete(&id).unwrap();
         let deleted = own_state(&node, &id);
-        assert!(deleted.state.deleted());
+        assert!(deleted.full.state.deleted());
         assert_eq!(code(node.delete(&id)), Some(ErrorCode::RecordIdInvalid));
         assert_eq!(
             code(node.change(&id, &memo_value("x", "y"))),
@@ -3300,12 +3256,12 @@ pub(crate) mod tests {
         );
         node.undelete(&id).unwrap();
         let back = own_state(&node, &id);
-        assert!(!back.state.deleted());
-        assert_eq!(back.state.fields, deleted.state.fields);
-        let removal = back.state.removal.unwrap();
+        assert!(!back.full.state.deleted());
+        assert_eq!(back.full.state.fields, deleted.full.state.fields);
+        let removal = back.full.state.removal.unwrap();
         assert!(!removal.stands);
-        assert!(removal.stamp > deleted.state.state_stamp.unwrap());
-        assert!(back.state.state_stamp.unwrap() > removal.stamp);
+        assert!(removal.stamp > deleted.full.state.state_stamp.unwrap());
+        assert!(back.full.state.state_stamp.unwrap() > removal.stamp);
         assert_eq!(
             code(node.delete("no uuid")),
             Some(ErrorCode::RecordIdInvalid)
@@ -3324,11 +3280,17 @@ pub(crate) mod tests {
         node.create(&id, &note, &note_value("n", vec![to_mimi.clone()]))
             .unwrap();
         let created = own_state(&node, &id);
-        let names: Vec<&str> = created.state.fields.keys().map(String::as_str).collect();
+        let names: Vec<&str> = created
+            .full
+            .state
+            .fields
+            .keys()
+            .map(String::as_str)
+            .collect();
         let mimi_part = format!("links/{}", mimi.to_lowercase());
         assert_eq!(names, ["links", mimi_part.as_str(), "text"]);
         assert_eq!(
-            created.state.fields[&mimi_part]
+            created.full.state.fields[&mimi_part]
                 .value
                 .as_deref()
                 .map(|v| v[0]),
@@ -3339,12 +3301,15 @@ pub(crate) mod tests {
         node.change(&id, &note_value("n", vec![to_vet])).unwrap();
         let changed = own_state(&node, &id);
         let vet_part = format!("links/{vet}");
-        assert_eq!(changed.state.fields[&mimi_part].value, Some(vec![0]));
+        assert_eq!(changed.full.state.fields[&mimi_part].value, Some(vec![0]));
         let stamp = stamp_of_field(&changed, &vet_part);
-        assert!(stamp > created.state.state_stamp.unwrap());
+        assert!(stamp > created.full.state.state_stamp.unwrap());
         assert_eq!(stamp_of_field(&changed, &mimi_part), stamp);
         assert_eq!(stamp_of_field(&changed, "links"), stamp);
-        assert_eq!(changed.state.fields["text"], created.state.fields["text"]);
+        assert_eq!(
+            changed.full.state.fields["text"],
+            created.full.state.fields["text"]
+        );
     }
 
     #[test]
@@ -3357,7 +3322,7 @@ pub(crate) mod tests {
             check_file(&file).unwrap().records[0].record().1
         };
         node.create(&id, &memo, &memo_value("one", "")).unwrap();
-        let first = own_state(&node, &id).state.state_stamp.unwrap();
+        let first = own_state(&node, &id).full.state.state_stamp.unwrap();
         assert_eq!(
             sent(
                 &mut node,
@@ -3366,7 +3331,7 @@ pub(crate) mod tests {
             first
         );
         node.change(&id, &memo_value("two", "")).unwrap();
-        let second = own_state(&node, &id).state.state_stamp.unwrap();
+        let second = own_state(&node, &id).full.state.state_stamp.unwrap();
         assert!(second > first);
         assert_eq!(
             sent(
@@ -3376,7 +3341,7 @@ pub(crate) mod tests {
             second
         );
         node.delete(&id).unwrap();
-        let third = own_state(&node, &id).state.state_stamp.unwrap();
+        let third = own_state(&node, &id).full.state.state_stamp.unwrap();
         assert_eq!(sent(&mut node, OutgoingRecord::deleted(&id)), third);
     }
 
@@ -3442,7 +3407,7 @@ pub(crate) mod tests {
         let again = versions(&[record]);
         assert!(withdrawn[0] > shared[0]);
         assert!(again[0] > withdrawn[0]);
-        assert_eq!(own_state(&node, &id).state.state_stamp, Some(again[0]));
+        assert_eq!(own_state(&node, &id).full.state.state_stamp, Some(again[0]));
     }
 
     #[test]
@@ -3475,12 +3440,15 @@ pub(crate) mod tests {
         ]);
         node.change(&id, &value).unwrap();
         let after = own_state(&node, &id);
-        assert_eq!(after.state.fields["text"], before.state.fields["text"]);
+        assert_eq!(
+            after.full.state.fields["text"],
+            before.full.state.fields["text"]
+        );
         for name in ["note", "tag"] {
-            assert_eq!(after.state.fields[name].schema, memo_2.fingerprint().0);
-            assert!(after.state.fields[name].stamp > before.state.state_stamp.unwrap());
+            assert_eq!(after.full.state.fields[name].schema, memo_2.fingerprint().0);
+            assert!(after.full.state.fields[name].stamp > before.full.state.state_stamp.unwrap());
         }
-        assert_eq!(after.description, memo_2.fingerprint().0);
+        assert_eq!(after.description, Some(memo_2.fingerprint().0));
     }
 
     #[test]
@@ -3500,6 +3468,6 @@ pub(crate) mod tests {
             code(node.create(&id, &memo, &memo_value("one", ""))),
             Some(ErrorCode::VersionInvalid)
         );
-        assert!(load_own_state(node.store(), &id).unwrap().is_none());
+        assert!(read_record(node.store(), &id).unwrap().is_none());
     }
 }

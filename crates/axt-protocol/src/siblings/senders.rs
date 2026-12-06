@@ -14,7 +14,9 @@ use crate::sync::SchemaPrint;
 use crate::value::hex;
 
 use super::wire::{self, body_json, message, read_body, sha, uuid_key};
-use super::{Day, Device, Full, Hash, Held, Id, Kept, Part, Ref, parts};
+use super::{Day, Device, Hash, Id, Ref};
+#[cfg(feature = "conformance")]
+use super::{Full, Held, Kept, Part, parts};
 
 /// A kept `PROPOSAL`: the message, the record of the set, the day the device took it,
 /// and whether it showed it.
@@ -101,6 +103,7 @@ impl Sender {
 /// A kept message of a known sender as the input of a device gives it: the message, the
 /// siblings it is delivered to, and for a record message the writer schema of a `DATA`
 /// or the type of a tombstone.
+#[cfg(feature = "conformance")]
 pub(crate) struct KeptInput {
     pub(crate) message: Vec<u8>,
     pub(crate) delivered: Vec<Key>,
@@ -109,6 +112,7 @@ pub(crate) struct KeptInput {
 }
 
 /// An owner's layer of a known sender's record as the input of a device gives it.
+#[cfg(feature = "conformance")]
 pub(crate) struct LayerInput {
     pub(crate) id: String,
     pub(crate) type_name: String,
@@ -119,6 +123,7 @@ pub(crate) struct LayerInput {
 }
 
 /// A known sender in the form of `spec/conformance.md`, section 5.14.
+#[cfg(feature = "conformance")]
 pub(crate) struct KnownInput {
     pub(crate) origin: Key,
     pub(crate) known_by: Option<Vec<Key>>,
@@ -212,6 +217,7 @@ impl Device {
     /// A known sender in the form of `spec/conformance.md`, section 5.14: its keys, its
     /// kept messages with the siblings each is delivered to, and the owner's layers of
     /// its records.
+    #[cfg(feature = "conformance")]
     pub(crate) fn know(&mut self, v: KnownInput) -> Result<(), Error> {
         let serial = self.new_sender(v.origin);
         let name = serial.to_string();
@@ -374,6 +380,9 @@ impl Device {
                         .find(|f| f.hash == h)
                         .map(|f| f.id.clone())
                 });
+                if again.is_none() {
+                    Self::top_up(self.fresh, &mut self.forward_ids)?;
+                }
                 let id = match &again {
                     Some(id) => id.clone(),
                     None => self

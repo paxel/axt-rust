@@ -460,3 +460,128 @@ fn a_silent_client_is_closed_after_the_open_wait() {
     let first = server.next_event_within(Duration::from_secs(10)).unwrap();
     assert!(matches!(first, ConnectionEvent::Closed), "{first:?}");
 }
+
+/// Two devices of one set: "node a" added "node b" to its set.
+fn set_of_two() -> (Node, Node) {
+    use crate::device_sets::fixtures::device_add;
+    let chain = device_add(&TestKey::named("node a"), &TestKey::named("node b"));
+    let device = |name: &str| {
+        let mut node = open(name, manifest("Notes", &["org.example.Memo"]), vec![memo()]);
+        node.live_chain(&chain).unwrap();
+        Arc::new(Mutex::new(node))
+    };
+    (device("node a"), device("node b"))
+}
+
+/// The first record change in `got` within ten seconds, taken out of it.
+fn next_change(got: &Got) -> RecordChange {
+    for _ in 0..1000 {
+        if let Some(change) = {
+            let mut got = got.lock().unwrap();
+            (!got.is_empty()).then(|| got.remove(0))
+        } {
+            return change;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("no record change in time");
+}
+
+/// A live connection from `b` to `a`, both open.
+fn connect_set(
+    a: &Node,
+    b: &Node,
+    a_got: &Got,
+    b_got: &Got,
+) -> (Connection<MemoryStore>, Connection<MemoryStore>) {
+    let listener = AxtNode::listen_with(a, "127.0.0.1:0", FAST).unwrap();
+    let address = listener.local_addr().unwrap();
+    let to_a = AxtNode::connect_with(b, &[address], None, callbacks(b_got), FAST).unwrap();
+    let from_b = listener.accept(callbacks(a_got)).unwrap();
+    for (connection, name) in [(&to_a, "node a"), (&from_b, "node b")] {
+        let key = wait_for(connection, |e| match e {
+            ConnectionEvent::Opened { key } => Some(*key),
+            // A device of the own set is no first contact.
+            ConnectionEvent::KeyUnknown { .. } | ConnectionEvent::Failed { .. } => {
+                panic!("{e:?}")
+            }
+            _ => None,
+        });
+        assert_eq!(key, TestKey::named(name).public);
+    }
+    (to_a, from_b)
+}
+
+#[test]
+fn the_devices_of_a_set_keep_the_same_records_over_a_live_connection() {
+    let (a, b) = set_of_two();
+    let (a_got, b_got) = (Got::default(), Got::default());
+    let (to_a, from_b) = connect_set(&a, &b, &a_got, &b_got);
+    let own = crate::value::hex(&TestKey::named("node a").public);
+
+    // A create on A arrives on B.
+    a.lock()
+        .unwrap()
+        .create(ID, &memo(), &memo_value("milk", "two"))
+        .unwrap();
+    let created = next_change(&b_got);
+    assert_eq!(created.kind, RecordChangeKind::Changed);
+    assert_eq!(created.outcome, Outcome::Applied);
+    assert_eq!(created.id, ID);
+    assert_eq!(created.type_name.as_deref(), Some("org.example.Memo"));
+    assert_eq!(created.value, Some(memo_value("milk", "two")));
+    // The records of the set are the app's own, named by its own key.
+    assert_eq!(
+        created.sender,
+        crate::value::hex(&TestKey::named("node b").public)
+    );
+
+    // A change of one field on B arrives on A, merged into A's state.
+    b.lock()
+        .unwrap()
+        .change(ID, &memo_value("milk", "three"))
+        .unwrap();
+    let changed = next_change(&a_got);
+    assert_eq!(changed.kind, RecordChangeKind::Changed);
+    assert_eq!(changed.outcome, Outcome::Merged);
+    assert_eq!(changed.value, Some(memo_value("milk", "three")));
+    assert_eq!(changed.sender, own);
+
+    // A deletion and its taking back arrive with their kinds.
+    a.lock().unwrap().delete(ID).unwrap();
+    let deleted = next_change(&b_got);
+    assert_eq!(
+        (deleted.kind, deleted.value),
+        (RecordChangeKind::Deleted, None)
+    );
+    a.lock().unwrap().undelete(ID).unwrap();
+    let back = next_change(&b_got);
+    assert_eq!(back.kind, RecordChangeKind::Undeleted);
+    assert_eq!(back.value, Some(memo_value("milk", "three")));
+
+    // A change made while the devices are apart goes with the next connection.
+    to_a.close();
+    closed(&to_a);
+    closed(&from_b);
+    b.lock()
+        .unwrap()
+        .change(ID, &memo_value("bread", "three"))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(a_got.lock().unwrap().is_empty());
+    let (to_a, _from_b) = connect_set(&a, &b, &a_got, &b_got);
+    let later = next_change(&a_got);
+    assert_eq!(later.kind, RecordChangeKind::Changed);
+    assert_eq!(later.value, Some(memo_value("bread", "three")));
+    to_a.close();
+    closed(&to_a);
+
+    // Both keep one state of the record, and the bookkeeping of the other device.
+    for node in [&a, &b] {
+        let node = node.lock().unwrap();
+        let store = &node.store().data;
+        assert!(store.contains_key(&format!("state/{ID}")));
+        assert!(store.keys().any(|k| k.starts_with("set/kept/")));
+        assert!(b_got.lock().unwrap().is_empty());
+    }
+}

@@ -22,27 +22,35 @@ use std::sync::LazyLock;
 use serde_json::json;
 
 use crate::device_sets::{DeviceSetReceiver, Key, KeyState};
+#[cfg(feature = "conformance")]
 use crate::ed25519;
 use crate::envelope::{self, Kind, MAX_MESSAGE_BYTES};
 use crate::error::{Error, ErrorCode};
 use crate::keys::SigningSeed;
 use crate::limits::{
     PROTOCOL_ACK_RECORDS, PROTOCOL_ERROR_RECORD_ID, PROTOCOL_OFFER_TYPES, SYNC_CHANGE_FIELD_NAME,
-    SYNC_CHANGE_FIELDS, SYNC_CHANGE_TYPE, TRANSPORTS_HOLDING, TRANSPORTS_LONGEST_HOLDING,
+    SYNC_CHANGE_FIELDS, SYNC_CHANGE_TYPE,
 };
+#[cfg(feature = "conformance")]
+use crate::limits::{TRANSPORTS_HOLDING, TRANSPORTS_LONGEST_HOLDING};
 use crate::manifest::check_manifest;
 use crate::node::next_stamp;
 use crate::records::element_lists_of;
 use crate::schema::Schema;
 use crate::shown::Keep;
 use crate::signing::verify_live_message;
-use crate::sync::{self, Action, FieldState, Removal, SchemaPrint, Stamping, State, kept_to_pass};
+use crate::sync::{
+    self, Action, FieldState, Refused, Removal, SchemaPrint, Stamping, State, kept_to_pass,
+};
 use crate::type_description::TypeDescription;
 use crate::value::{Value, hex};
 
+#[cfg(feature = "conformance")]
 pub(crate) use others::{LayerAction, Taken};
 use senders::Sender;
+#[cfg(feature = "conformance")]
 pub(crate) use senders::{KeptInput, KnownInput, LayerInput};
+pub(crate) use stored::{Channel, Transient, read_record, write_record};
 use wire::{body, body_json, message, read_body, sha, uuid_key};
 
 /// A record's id as its 128-bit value.
@@ -55,12 +63,15 @@ pub(crate) type Hash = [u8; 32];
 type Day = i64;
 
 /// A seconds-long day (section 10.1).
+#[cfg(feature = "conformance")]
 const DAY_SECONDS: i64 = 86_400;
 
 /// How many days a device keeps a `CHANGE` or a `FORWARD` it sent (section 10.1).
+#[cfg(feature = "conformance")]
 const KEEP_DAYS: i64 = TRANSPORTS_LONGEST_HOLDING / DAY_SECONDS;
 
 /// The holding time of a relay in days.
+#[cfg(feature = "conformance")]
 const HOLDING_DAYS: i64 = TRANSPORTS_HOLDING / DAY_SECONDS;
 
 /// A record of the set by its id, or an owner's layer by the serial of its sender and
@@ -175,6 +186,9 @@ pub(crate) struct Held {
     pub(crate) restored: bool,
     /// The field states never stamped that it held when the device restored a backup.
     pub(crate) unstamped: BTreeMap<String, FieldState>,
+    /// The fingerprint of the type its user last wrote it with.
+    #[serde(default)]
+    pub(crate) description: Option<SchemaPrint>,
 }
 
 /// What a `CHANGE` of a record carries besides its state stamp (section 10.2).
@@ -344,6 +358,7 @@ struct Sibling {
 
 impl Sibling {
     /// A sibling with a channel.
+    #[cfg(feature = "conformance")]
     fn open() -> Self {
         Self {
             open: true,
@@ -446,6 +461,7 @@ fn reject(code: ErrorCode, detail: &str) -> Fault {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OnDelete {
     Delete,
+    #[cfg(feature = "conformance")]
     Keep,
 }
 
@@ -471,6 +487,7 @@ static EXAMPLE_DESCRIPTIONS: LazyLock<HashMap<String, Value>> = LazyLock::new(||
 
 /// The schemas of the example types by their fingerprints, which a device holds to show
 /// a received record.
+#[cfg(feature = "conformance")]
 static EXAMPLE_SCHEMAS: LazyLock<BTreeMap<SchemaPrint, String>> = LazyLock::new(|| {
     EXAMPLE_DESCRIPTIONS
         .keys()
@@ -488,6 +505,7 @@ fn takes(own: &Full, other: &Full) -> bool {
 
 /// A state in the form of `spec/conformance.md`, section 5.14, with its keep for an
 /// owner's layer.
+#[cfg(feature = "conformance")]
 pub(crate) fn state_json(full: &Full, layer: bool) -> serde_json::Value {
     let mut json = full.state.to_json(true);
     if layer && let Some(object) = json.as_object_mut() {
@@ -506,6 +524,22 @@ pub(crate) fn state_json(full: &Full, layer: bool) -> serde_json::Value {
     json
 }
 
+/// The key a message of a device is addressed to, by the `to` of its body.
+pub(crate) fn addressee(m: &[u8]) -> Option<Key> {
+    let envelope = envelope::decode_message(m).ok()?;
+    wire::key(&read_body(envelope.kind, &envelope.body)?, "to")
+}
+
+/// What a change of the device's user comes to.
+pub(crate) enum UserStep {
+    /// It is made: the messages the device sends.
+    Made(Sent),
+    /// The record does not allow it.
+    Refused(Refused),
+    /// No stamps are left for it (section 2.3).
+    NotMade,
+}
+
 /// What a step of the device gives back: the messages it sends.
 pub(crate) type Sent = Vec<Vec<u8>>;
 
@@ -518,6 +552,7 @@ pub(crate) struct Receipt {
 }
 
 /// The input of a device: its keys, schemas, ids, and what it knows of its siblings.
+#[cfg(feature = "conformance")]
 pub(crate) struct DeviceInput {
     pub(crate) seed: SigningSeed,
     pub(crate) highest: i64,
@@ -538,6 +573,7 @@ pub(crate) struct DeviceInput {
 /// What the device holds of a record when it begins, with what it keeps for each
 /// sibling: whether the record is known to it, the names of the field states delivered
 /// to it, and whether the removal is.
+#[cfg(feature = "conformance")]
 pub(crate) struct RecordInput {
     pub(crate) id: String,
     pub(crate) held: Held,
@@ -588,6 +624,9 @@ pub(crate) struct Device {
     day: Day,
     now_ms: i64,
     r: VecDeque<u16>,
+    /// Whether the device takes new ids and random parts where its queues are empty;
+    /// the conformance adapter gives them instead.
+    fresh: bool,
 }
 
 /// A forwarded addition or removal kept to be tried again (section 19.3): the message,
@@ -619,6 +658,7 @@ fn change_version(stamp: i64, content: &Content) -> i64 {
 
 impl Device {
     /// A device of `input`.
+    #[cfg(feature = "conformance")]
     pub(crate) fn new(input: DeviceInput) -> Self {
         let key = ed25519::public_key_of(&input.seed);
         let mut descriptions = HashMap::new();
@@ -681,6 +721,7 @@ impl Device {
             day: 0,
             now_ms: 0,
             r: VecDeque::new(),
+            fresh: false,
         };
         for other in input.others {
             device.new_sender(other);
@@ -690,11 +731,13 @@ impl Device {
 
     /// A sender the user forgot before the device begins: its first key, its current
     /// and its removed keys.
+    #[cfg(feature = "conformance")]
     pub(crate) fn forgot(&mut self, origin: Key, current: Vec<Key>, removed: Vec<Key>) {
         self.forgotten.push((origin, current, removed));
     }
 
     /// The clock and the random parts of the stamps the device takes in this step.
+    #[cfg(feature = "conformance")]
     pub(crate) fn at(&mut self, now_ms: i64, r: Vec<u16>) {
         self.now_ms = now_ms;
         self.r = r.into();
@@ -702,10 +745,28 @@ impl Device {
 
     /// The next random part.
     fn draw(&mut self) -> u16 {
-        self.r.pop_front().unwrap_or(0)
+        match self.r.pop_front() {
+            Some(r) => r,
+            None if self.fresh => {
+                let mut bytes = [0; 2];
+                // Without random bytes the part is 0, which section 2.2 allows.
+                let _ = getrandom::fill(&mut bytes);
+                u16::from_le_bytes(bytes)
+            }
+            None => 0,
+        }
+    }
+
+    /// Makes sure that `queue` holds an id when the device takes fresh ones.
+    fn top_up(fresh: bool, queue: &mut VecDeque<String>) -> Result<(), Error> {
+        if fresh && queue.is_empty() {
+            queue.push_back(crate::node::new_record_id().map_err(Error::store)?);
+        }
+        Ok(())
     }
 
     /// An offer of the device accepted by `sibling` in the channel when it begins.
+    #[cfg(feature = "conformance")]
     pub(crate) fn accept_offered(&mut self, sibling: &Key, print: SchemaPrint) {
         if let Some(s) = self.sib.get_mut(sibling) {
             s.accepted.insert(print);
@@ -713,6 +774,7 @@ impl Device {
     }
 
     /// The kept `MANIFEST` of a sibling when the device begins.
+    #[cfg(feature = "conformance")]
     pub(crate) fn keep_manifest(&mut self, sibling: Key, message: Vec<u8>) {
         if let Some(revision) = manifest_revision(&message) {
             self.manifests.insert(sibling, (revision, message));
@@ -720,6 +782,7 @@ impl Device {
     }
 
     /// The revision of the manifest of `of` passed on to `to` when the device begins.
+    #[cfg(feature = "conformance")]
     pub(crate) fn passed_on(&mut self, to: &Key, of: Key, revision: i64) {
         if let Some(s) = self.sib.get_mut(to) {
             s.passed.insert(of, revision);
@@ -743,7 +806,7 @@ impl Device {
     // --- schemas (section 7.3) ---
 
     /// The text of a schema the device holds, by its fingerprint.
-    fn schema(&self, print: &SchemaPrint) -> Option<String> {
+    pub(crate) fn schema(&self, print: &SchemaPrint) -> Option<String> {
         self.schemas.get(print).cloned().or_else(|| {
             self.sib
                 .values()
@@ -841,6 +904,7 @@ impl Device {
     }
 
     /// A record the device holds when it begins.
+    #[cfg(feature = "conformance")]
     pub(crate) fn hold(&mut self, record: RecordInput) {
         let Some(key) = uuid_key(&record.id) else {
             return;
@@ -985,6 +1049,7 @@ impl Device {
         text: &str,
         count: i64,
     ) -> Result<Vec<u8>, Error> {
+        Self::top_up(self.fresh, &mut self.offer_ids)?;
         let offer_id = self
             .offer_ids
             .pop_front()
@@ -1178,6 +1243,7 @@ impl Device {
 
     /// A change of the user to a record of the set: whether the device makes it, and
     /// what it sends.
+    #[cfg(feature = "conformance")]
     pub(crate) fn user_change(
         &mut self,
         id: &str,
@@ -1185,10 +1251,27 @@ impl Device {
         action: Action,
         schema: SchemaPrint,
     ) -> Result<(bool, Sent), Error> {
+        Ok(match self.user_step(id, type_name, action, schema)? {
+            UserStep::Made(sent) => (true, sent),
+            UserStep::Refused(_) | UserStep::NotMade => (false, Vec::new()),
+        })
+    }
+
+    /// A change of the user to the record `id` of the type `type_name`, written with the
+    /// schema `schema`: the messages it sends, or why it is not made. A record id that
+    /// is no UUID is refused as [`Refused::Unknown`].
+    pub(crate) fn user_step(
+        &mut self,
+        id: &str,
+        type_name: &str,
+        action: Action,
+        schema: SchemaPrint,
+    ) -> Result<UserStep, Error> {
         let r = [self.draw(), self.draw()];
         let Some(key) = uuid_key(id) else {
-            return Ok((false, Vec::new()));
+            return Ok(UserStep::Refused(Refused::Unknown));
         };
+        let sets_fields = matches!(action, Action::Create(_) | Action::Set(_));
         let held = self.records.get(&key);
         let stamping = Stamping {
             now_ms: self.now_ms,
@@ -1196,18 +1279,19 @@ impl Device {
             highest: self.highest,
             r,
         };
-        let Ok(done) = sync::change(
+        let done = match sync::change(
             held.map(|h| &h.full.state),
             &self.key,
             action,
             schema,
             stamping,
             held.and_then(|h| h.to_pass),
-        ) else {
-            return Ok((false, Vec::new()));
+        ) {
+            Ok(done) => done,
+            Err(why) => return Ok(UserStep::Refused(why)),
         };
         let Some(state) = done.state.filter(|_| done.made) else {
-            return Ok((false, Vec::new()));
+            return Ok(UserStep::NotMade);
         };
         let before = parts_of(held);
         let held = self.records.entry(key).or_insert_with(|| Held {
@@ -1216,12 +1300,15 @@ impl Device {
         });
         held.full.state = state;
         held.to_pass = done.to_pass;
+        if sets_fields {
+            held.description = Some(schema);
+        }
         let now = held.full.parts();
         self.ids.entry(key).or_insert_with(|| id.to_owned());
         self.highest = done.highest;
         let due: BTreeSet<Part> = now.difference(&before).cloned().collect();
         self.due_for(Ref::Record(key), &due, None);
-        Ok((true, self.send_due()?))
+        Ok(UserStep::Made(self.send_due()?))
     }
 
     // --- requests (section 11.3) ---
@@ -1231,6 +1318,7 @@ impl Device {
         if self.requests.contains_key(sibling) {
             return Ok(Vec::new());
         }
+        Self::top_up(self.fresh, &mut self.request_ids)?;
         let id = self
             .request_ids
             .pop_front()
@@ -1316,6 +1404,7 @@ impl Device {
     // --- its siblings (section 12) ---
 
     /// A device has joined the set and has a channel to this one (section 12.3).
+    #[cfg(feature = "conformance")]
     pub(crate) fn add(&mut self, sibling: Key) -> Result<Sent, Error> {
         self.siblings.insert(sibling);
         self.sib.insert(sibling, Sibling::open());
@@ -1329,6 +1418,37 @@ impl Device {
         self.pass_on();
         out.extend(self.send_due()?);
         Ok(out)
+    }
+
+    /// Follows the app's own set, whose current keys are `current` and whose removed keys
+    /// are `removed` (section 7.1): a key that became current is a sibling, with a
+    /// channel when it is among `open`; a removed one is not any more (section 12.2).
+    pub(crate) fn follow_set(
+        &mut self,
+        current: &BTreeSet<Key>,
+        removed: &BTreeSet<Key>,
+        open: &BTreeSet<Key>,
+    ) {
+        for key in current {
+            if *key != self.key && !removed.contains(key) && self.siblings.insert(*key) {
+                self.sib.insert(
+                    *key,
+                    Sibling {
+                        open: open.contains(key),
+                        ..Sibling::default()
+                    },
+                );
+            }
+        }
+        let gone: Vec<Key> = self
+            .siblings
+            .iter()
+            .filter(|k| removed.contains(*k) || !current.contains(*k))
+            .copied()
+            .collect();
+        for key in gone {
+            self.remove(&key, false);
+        }
     }
 
     /// The device applies the removal of a sibling (sections 12.2 and 23.2): the
@@ -1363,6 +1483,7 @@ impl Device {
 
     /// The user has seen the senders known only by forwards of a removed sibling and
     /// kept those it did not forget: the origins of those it introduces itself to now.
+    #[cfg(feature = "conformance")]
     pub(crate) fn senders_kept(&mut self) -> Vec<Key> {
         let held = std::mem::take(&mut self.intro_waits);
         let mut out: Vec<Key> = held
@@ -1403,6 +1524,7 @@ impl Device {
     }
 
     /// The device restored its data from a backup (sections 12.1 and 23.1).
+    #[cfg(feature = "conformance")]
     pub(crate) fn restore(
         &mut self,
         highest: i64,
@@ -1490,6 +1612,7 @@ impl Device {
 
     /// The field states never stamped that the device held when it restored, and still
     /// holds unchanged, get the stamp -1 (sections 4.6 and 12.1).
+    #[cfg(feature = "conformance")]
     fn unknown_age(&mut self) {
         for r in self.refs() {
             let Some(held) = self.held_mut(r) else {
@@ -1513,6 +1636,7 @@ impl Device {
     }
 
     /// `n` days pass in which nothing reaches the device (sections 10.1, 10.3 and 11.3).
+    #[cfg(feature = "conformance")]
     pub(crate) fn days(&mut self, n: i64) -> Result<Sent, Error> {
         self.day = self.day.saturating_add(n);
         let day = self.day;
@@ -1628,6 +1752,7 @@ impl Device {
 
     /// A record message of a file whose sender is the device's own set, with the writer
     /// schema of the file: whether the device takes the record, and what it sends.
+    #[cfg(feature = "conformance")]
     pub(crate) fn file_record(
         &mut self,
         m: &[u8],
@@ -1724,6 +1849,22 @@ impl Device {
                 })
             }
         }
+    }
+
+    /// The `ERROR` with `code`, `detail` and `field` that reports the app's rejection of
+    /// what `m` brought.
+    pub(crate) fn report_rejection(
+        &self,
+        code: ErrorCode,
+        detail: &str,
+        field: Option<String>,
+        m: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        let reject = Reject {
+            field,
+            ..Reject::new(code, detail)
+        };
+        self.report(&reject, m)
     }
 
     /// The `ERROR` that reports `e` about `m`.
@@ -2492,6 +2633,7 @@ impl Device {
     /// Whether the device must not send a `DATA` of the record to another app because it
     /// holds a field state of unknown age of it while a request of its own is open
     /// (sections 5.1 and 12.1).
+    #[cfg(feature = "conformance")]
     fn held_back(&self, held: &Held) -> bool {
         let unknown = held.full.state.fields.values().any(|f| f.stamp == -1);
         let waiting = !self.requests.is_empty() && !self.answered;
@@ -2505,6 +2647,7 @@ impl Device {
     /// What the device keeps for each sibling of the record or layer `r`: whether it is
     /// known, the names of the delivered field states, whether the removal and the keep
     /// are.
+    #[cfg(feature = "conformance")]
     fn siblings_of(&self, r: Ref, held: &Held) -> Vec<(Key, bool, Vec<String>, bool, bool)> {
         let parts = held.full.parts();
         self.siblings
@@ -2532,6 +2675,7 @@ impl Device {
     }
 
     /// What the device holds of the record `id`.
+    #[cfg(feature = "conformance")]
     pub(crate) fn query(&self, id: &str) -> Option<RecordView> {
         let key = uuid_key(id)?;
         let held = self.records.get(&key)?;
@@ -2543,11 +2687,13 @@ impl Device {
     }
 
     /// Its highest stamp.
+    #[cfg(feature = "conformance")]
     pub(crate) fn highest(&self) -> i64 {
         self.highest
     }
 
     /// Its open requests: the id of each, by the sibling it is toward.
+    #[cfg(feature = "conformance")]
     pub(crate) fn requests(&self) -> Vec<(Key, String)> {
         self.requests
             .iter()
@@ -2557,6 +2703,7 @@ impl Device {
 }
 
 /// What a query shows of a record or a layer.
+#[cfg(feature = "conformance")]
 pub(crate) struct RecordView {
     pub(crate) held: Held,
     pub(crate) held_back: bool,
@@ -2566,6 +2713,7 @@ pub(crate) struct RecordView {
 }
 
 /// The revision of the manifest that the message `m` carries.
+#[cfg(feature = "conformance")]
 fn manifest_revision(m: &[u8]) -> Option<i64> {
     let envelope = envelope::decode_message(m).ok()?;
     let manifest = read_body(Kind::Manifest, &envelope.body)?;

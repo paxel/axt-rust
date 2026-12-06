@@ -347,6 +347,8 @@ impl<S: Store + Send + 'static> Connection<S> {
             asked: false,
             ready: false,
             errors_seen: 0,
+            sibling: None,
+            sibling_manifest: false,
         };
         thread::spawn(move || {
             runner.run(start);
@@ -592,6 +594,11 @@ struct Runner<S: Store> {
     ready: bool,
     /// How many errors of the other app were given as events.
     errors_seen: usize,
+    /// For a device of the app's own set, where the node puts the messages for it
+    /// (`spec/sync.md`, section 7.2).
+    sibling: Option<Receiver<Vec<u8>>>,
+    /// Whether that device's `MANIFEST` came.
+    sibling_manifest: bool,
 }
 
 impl<S: Store> Runner<S> {
@@ -774,10 +781,13 @@ impl<S: Store> Runner<S> {
             self.replay_held();
             self.after_messages();
             // What this end sends.
-            let (outgoing, close) = {
+            let (mut outgoing, close) = {
                 let mut inner = lock(&self.inner);
                 (std::mem::take(&mut inner.outgoing), inner.close)
             };
+            if let Some(sibling) = &self.sibling {
+                outgoing.extend(sibling.try_iter());
+            }
             let mut failed = false;
             for message in outgoing {
                 failed |= link.frame(&message_frame(&message)).is_err();
@@ -799,10 +809,11 @@ impl<S: Store> Runner<S> {
             if now.duration_since(last_received) >= self.timing.idle {
                 break End::Close;
             }
-            let manifest_in = lock(&self.inner)
-                .live
-                .as_ref()
-                .is_some_and(LiveApp::has_peer_manifest);
+            let manifest_in = self.sibling_manifest
+                || lock(&self.inner)
+                    .live
+                    .as_ref()
+                    .is_some_and(LiveApp::has_peer_manifest);
             if !manifest_in && now.duration_since(opened) >= self.timing.manifest {
                 break End::Close;
             }
@@ -835,6 +846,9 @@ impl<S: Store> Runner<S> {
             }
             End::Gone => link.close(),
         }
+        if self.sibling.is_some() {
+            lock(&self.node).close_sibling(&peer);
+        }
     }
 
     /// The beginning of an open connection with `peer`: the app of the connection,
@@ -844,12 +858,23 @@ impl<S: Store> Runner<S> {
     fn begin(&mut self, peer: Key) -> Result<bool, Error> {
         let mut node = lock(&self.node);
         if node.of_own_set(&peer)? {
-            // The exchange between the devices of a set (spec/sync.md, section 13.1) is
-            // not run in a live connection yet; the app protocol is not for them.
-            return Err(Error::axt(
-                crate::error::ErrorCode::NotAccepted,
-                "the other end is a device of the app's own set, whose exchange is not run yet",
-            ));
+            // A removed device of the set, or the app's own key, gets nothing
+            // (spec/sync.md, section 12.2).
+            if !node.is_sibling(&peer)? {
+                return Ok(false);
+            }
+            // A device of the own set is no first contact (spec/sync.md, section 7.1):
+            // the exchange of the set runs instead of the app protocol.
+            let (outbox, messages) = channel();
+            node.open_sibling(peer, outbox)?;
+            self.sibling = Some(messages);
+            let mut inner = lock(&self.inner);
+            inner.peer = Some(peer);
+            inner.accepted = true;
+            drop(inner);
+            drop(node);
+            self.event(ConnectionEvent::Opened { key: peer });
+            return Ok(true);
         }
         let mut state = node.key_state(&peer)?;
         match state {
@@ -889,8 +914,33 @@ impl<S: Store> Runner<S> {
         }
     }
 
+    /// Processes one message of a device of the app's own set.
+    fn on_sibling_message(&mut self, message: &[u8]) -> Option<End> {
+        let kind = envelope::decode_message(message).ok().map(|e| e.kind);
+        let mut node = lock(&self.node);
+        let peer = lock(&self.inner).peer?;
+        let result = match kind {
+            Some(Kind::DeviceAdd | Kind::DeviceRemove) => node.live_chain(message),
+            _ => node.sibling_message(peer, message, &mut self.callbacks),
+        };
+        if let Err(e) = result {
+            drop(node);
+            self.event(ConnectionEvent::Failed {
+                message: e.to_string(),
+            });
+            return Some(End::Close);
+        }
+        if kind == Some(Kind::Manifest) {
+            self.sibling_manifest = true;
+        }
+        None
+    }
+
     /// Processes one message of the other app.
     fn on_message(&mut self, message: &[u8]) -> Option<End> {
+        if self.sibling.is_some() {
+            return self.on_sibling_message(message);
+        }
         let kind = envelope::decode_message(message).ok().map(|e| e.kind);
         let mut node = lock(&self.node);
         let mut inner = lock(&self.inner);

@@ -4,10 +4,12 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(any(test, feature = "conformance"))]
 use serde_json::{Map, Value as Json, json};
 
 use crate::device_sets::Key;
 use crate::node::next_stamp;
+#[cfg(any(test, feature = "conformance"))]
 use crate::value::hex;
 
 /// The fingerprint of a writer schema, as a field state holds it.
@@ -32,7 +34,6 @@ impl FieldState {
     /// Whether this field state is later than `other` (section 4.1, rules 1 to 3): the
     /// stamp, then the device key, then the bytes of the value, `None` the lowest, then
     /// the schema, each compared as unsigned bytes.
-    #[cfg(any(test, feature = "conformance"))]
     pub(crate) fn later_than(&self, other: &Self) -> bool {
         (self.stamp, &self.device, &self.value, &self.schema)
             > (other.stamp, &other.device, &other.value, &other.schema)
@@ -52,7 +53,6 @@ pub(crate) struct Removal {
 
 impl Removal {
     /// Whether this removal is later than `other` (section 4.2).
-    #[cfg(any(test, feature = "conformance"))]
     pub(crate) fn later_than(&self, other: &Self) -> bool {
         (self.stamp, &self.device, self.stands) > (other.stamp, &other.device, other.stands)
     }
@@ -86,7 +86,6 @@ impl State {
 
     /// The highest stamp of this state: of its field states, its removal and its state
     /// stamp; 0 without one (section 4.4, step 1).
-    #[cfg(any(test, feature = "conformance"))]
     pub(crate) fn seen(&self) -> i64 {
         self.fields
             .values()
@@ -98,6 +97,7 @@ impl State {
 
     /// The state as JSON: stamps as decimal text with `text_stamps` (the vectors of
     /// `spec/conformance.md`, section 5.14), as numbers otherwise (the store).
+    #[cfg(any(test, feature = "conformance"))]
     pub(crate) fn to_json(&self, text_stamps: bool) -> Json {
         let stamp = |s: i64| {
             if text_stamps {
@@ -134,6 +134,7 @@ impl State {
 
     /// The state of [`State::to_json`], with stamps as numbers or as decimal text;
     /// `None` for JSON that is no state.
+    #[cfg(any(test, feature = "conformance"))]
     pub(crate) fn from_json(json: &Json) -> Option<Self> {
         let fields = json
             .get("fields")?
@@ -176,6 +177,7 @@ impl State {
 }
 
 /// A stamp of JSON, a number or decimal text.
+#[cfg(any(test, feature = "conformance"))]
 pub(crate) fn stamp_of(json: &Json) -> Option<i64> {
     match json {
         Json::String(text) => text.parse().ok(),
@@ -336,7 +338,6 @@ pub(crate) fn kept_to_pass(to_pass: Option<i64>, state_stamp: Option<i64>) -> Op
 }
 
 /// Which state stands for a field name or for the removal in a merge (section 4.1).
-#[cfg(any(test, feature = "conformance"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Side {
     Own,
@@ -354,7 +355,6 @@ impl Side {
 }
 
 /// The merge of two states by sections 4.1 and 4.2.
-#[cfg(any(test, feature = "conformance"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Merged {
     pub(crate) fields: BTreeMap<String, FieldState>,
@@ -365,7 +365,6 @@ pub(crate) struct Merged {
     pub(crate) removal_taken: bool,
 }
 
-#[cfg(any(test, feature = "conformance"))]
 impl Merged {
     /// Whether the device took a field state or the removal from the other state.
     pub(crate) fn took(&self) -> bool {
@@ -375,7 +374,6 @@ impl Merged {
 
 /// The merge of sections 4.1 and 4.2 on a device whose state is `own`, `None` for a
 /// device that holds no state of the record, with `other`.
-#[cfg(any(test, feature = "conformance"))]
 pub(crate) fn merge(own: Option<&State>, other: &State) -> Merged {
     let mut fields = own.map(|s| s.fields.clone()).unwrap_or_default();
     let mut stands: BTreeMap<String, Side> = fields
@@ -404,7 +402,6 @@ pub(crate) fn merge(own: Option<&State>, other: &State) -> Merged {
 }
 
 /// What a device keeps of a record beside its state, after a merge (section 4.4).
-#[cfg(any(test, feature = "conformance"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AfterMerge {
     /// Its state stamp of the record.
@@ -420,7 +417,6 @@ pub(crate) struct AfterMerge {
 /// Section 4.4 after a merge: the device counts `other_seen`, the highest stamp of the
 /// other state, and the other state's state stamp as seen, and takes a new state stamp
 /// if it `took` something or held no state (`own_state_stamp` is `None` then).
-#[cfg(any(test, feature = "conformance"))]
 #[expect(
     clippy::too_many_arguments,
     reason = "the inputs of section 4.4, as the vectors give them"

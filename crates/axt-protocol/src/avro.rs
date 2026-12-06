@@ -114,6 +114,15 @@ pub(crate) fn record_names(schema: &AvroSchema) -> Option<(String, Vec<String>)>
     }
 }
 
+/// The names of the fields of `schema`, a record schema, in their order; none for
+/// another schema.
+pub(crate) fn field_names(schema: &AvroSchema) -> Vec<String> {
+    match schema {
+        AvroSchema::Record(r) => r.fields.iter().map(|f| f.name.clone()).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// The schema of the field `name` of `schema`, a record schema, standing on its own: a
 /// named type it refers to that is defined elsewhere in `schema` is written out in full
 /// where it first appears. `None` for another schema or a record without that field.
@@ -353,7 +362,6 @@ fn read_datum(schema: &AvroSchema, bytes: &[u8]) -> Result<AvroValue, String> {
 }
 
 /// The number of bytes of the one datum of `schema` at the start of `bytes`.
-#[cfg(feature = "conformance")]
 pub(crate) fn datum_length(schema: &AvroSchema, bytes: &[u8]) -> Result<usize, String> {
     configure();
     let reader = GenericDatumReader::builder(schema)

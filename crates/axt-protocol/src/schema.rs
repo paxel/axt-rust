@@ -159,6 +159,12 @@ impl Schema {
         avro::record_names(&self.avro)
     }
 
+    /// The names of the fields of this record schema, in their order; none for another
+    /// schema.
+    pub(crate) fn field_names(&self) -> Vec<String> {
+        avro::field_names(&self.avro)
+    }
+
     /// The plan that reads data of this schema, as the writer, as `reader` (Avro 1.12
     /// schema resolution); the text says why the two do not resolve.
     pub(crate) fn resolution(&self, reader: &Schema) -> Result<avro::Resolution, String> {
@@ -207,14 +213,12 @@ impl Schema {
     }
 
     /// The full name of this record schema; `None` for another schema.
-    #[cfg(feature = "conformance")]
     pub(crate) fn record_name(&self) -> Option<String> {
         self.record_names().map(|(name, _)| name)
     }
 
     /// The number of bytes of the one datum of this schema at the start of `bytes`; `None`
     /// where no datum begins there.
-    #[cfg(feature = "conformance")]
     pub(crate) fn datum_length(&self, bytes: &[u8]) -> Option<usize> {
         avro::datum_length(&self.avro, bytes).ok()
     }

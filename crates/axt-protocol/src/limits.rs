@@ -81,13 +81,10 @@ pub(crate) const TRANSPORTS_PING_INTERVAL: u64 = 30;
 /// a live connection.
 pub(crate) const TRANSPORTS_IDLE_WAIT: u64 = 90;
 /// `sync.change_fields`: the most entries of `fields` in one `CHANGE`.
-#[cfg(feature = "conformance")]
 pub(crate) const SYNC_CHANGE_FIELDS: usize = 4096;
 /// `sync.change_field_name`: the most bytes of the name of a field state in a `CHANGE`.
-#[cfg(feature = "conformance")]
 pub(crate) const SYNC_CHANGE_FIELD_NAME: usize = 512;
 /// `sync.change_type`: the most bytes of the full name of the type in a `CHANGE`.
-#[cfg(feature = "conformance")]
 pub(crate) const SYNC_CHANGE_TYPE: usize = 512;
 /// `transports.holding`: how long a relay holds a message, in seconds, after which a
 /// sender sends a message without an outcome again.
@@ -97,10 +94,8 @@ pub(crate) const TRANSPORTS_HOLDING: i64 = 1_209_600;
 #[cfg(feature = "conformance")]
 pub(crate) const TRANSPORTS_LONGEST_HOLDING: i64 = 1_296_000;
 /// `shares.proposal_fields`: the most entries of `fields` in one `PROPOSAL`.
-#[cfg(feature = "conformance")]
 pub(crate) const SHARES_PROPOSAL_FIELDS: usize = 4096;
 /// `shares.proposal_field_name`: the most bytes of a field name in a `PROPOSAL`.
-#[cfg(feature = "conformance")]
 pub(crate) const SHARES_PROPOSAL_FIELD_NAME: usize = 512;
 /// `shares.proposal_value_bytes`: the most value bytes of one `PROPOSAL`.
 #[cfg(feature = "conformance")]

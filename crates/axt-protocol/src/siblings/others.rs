@@ -3,30 +3,40 @@
 //! 17.2 and 22.2), the owner's layer of a received record (section 21), and forgetting a
 //! sender (section 20.5).
 
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "conformance")]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
-use serde_json::{Map, Value as Json, json};
+use serde_json::Value as Json;
+#[cfg(feature = "conformance")]
+use serde_json::{Map, json};
 
 use crate::device_sets::{Key, KnownSender, Try};
 use crate::envelope::{self, Envelope, Kind, RecordRef};
 use crate::error::ErrorCode;
 use crate::limits::{ENVELOPE_SCHEMA, ENVELOPE_SCHEMA_DEPTH};
 use crate::manifest::check_manifest;
+#[cfg(feature = "conformance")]
 use crate::node::next_stamp;
+#[cfg(feature = "conformance")]
 use crate::records::element_lists_of;
 use crate::schema::Schema;
 use crate::schemas::axt_schema;
+#[cfg(feature = "conformance")]
 use crate::shown::{self, Keep};
 use crate::signing::verify_live_message;
-use crate::sync::{FieldState, Removal, SchemaPrint, State, can_begin_change};
-use crate::value::{Value, hex};
+use crate::sync::SchemaPrint;
+#[cfg(feature = "conformance")]
+use crate::sync::{FieldState, Removal, State, can_begin_change};
+use crate::value::Value;
+#[cfg(feature = "conformance")]
+use crate::value::hex;
 
 use super::senders::{Received, Sender, keep_record, kind_of};
 use super::wire::{self, read_body, sha, uuid_key};
-use super::{
-    AckEntry, Device, Early, Fault, Full, Held, Id, OnDelete, Part, Receipt, Ref, Reject, Sent,
-    parts, reject,
-};
+use super::{AckEntry, Device, Early, Fault, Held, Id, Part, Receipt, Ref, Reject, parts, reject};
+#[cfg(feature = "conformance")]
+use super::{Full, OnDelete, Sent};
 
 /// The kinds of messages a sibling forwards (section 18.2).
 const FORWARDED: [Kind; 7] = [
@@ -81,6 +91,7 @@ fn json_depth(json: &Json) -> usize {
 }
 
 /// Sets the member `name` of the JSON object `out`.
+#[cfg(feature = "conformance")]
 fn set(out: &mut Json, name: &str, value: Json) {
     if let Some(object) = out.as_object_mut() {
         object.insert(name.to_owned(), value);
@@ -225,6 +236,7 @@ fn stands_over(raw: &[u8], text: Option<&str>, kept: &Received) -> bool {
 }
 
 /// The field states of an owner's layer that hold an owner's value (section 17.1).
+#[cfg(feature = "conformance")]
 fn owner_values(layer: Option<&Full>) -> BTreeMap<String, FieldState> {
     layer
         .map(|l| {
@@ -239,12 +251,14 @@ fn owner_values(layer: Option<&Full>) -> BTreeMap<String, FieldState> {
 }
 
 /// Whether the owner's removal stands (section 21.1).
+#[cfg(feature = "conformance")]
 fn owner_deleted(layer: Option<&Full>) -> bool {
     layer.is_some_and(|l| l.state.removal.is_some_and(|r| r.stands))
 }
 
 /// Whether two values of a field are the same value, each decoded with the schema it
 /// was written with (section 22.2).
+#[cfg(feature = "conformance")]
 fn same_value(name: &str, a: &[u8], a_schema: &Schema, b: &[u8], b_schema: &Schema) -> bool {
     let (Some(one), Some(other)) = (a_schema.field_schema(name), b_schema.field_schema(name))
     else {
@@ -257,6 +271,7 @@ fn same_value(name: &str, a: &[u8], a_schema: &Schema, b: &[u8], b_schema: &Sche
 }
 
 /// A message of another app taken by the device itself: what it did with it.
+#[cfg(feature = "conformance")]
 pub(crate) enum Taken {
     /// An addition, a removal, a `MANIFEST` or a `PROPOSAL`: whether it took it.
     Kept(bool),
@@ -268,6 +283,7 @@ pub(crate) enum Taken {
 }
 
 /// A change of the user to the owner's layer of a received record (section 21.2).
+#[cfg(feature = "conformance")]
 #[derive(Debug, Clone)]
 pub(crate) enum LayerAction {
     Set(BTreeMap<String, Vec<u8>>),
@@ -281,6 +297,7 @@ pub(crate) enum LayerAction {
 impl Device {
     /// The schemas a device holds to show a received record: its own, and those of the
     /// record's messages.
+    #[cfg(feature = "conformance")]
     fn shown_schemas(&self, extra: &[(SchemaPrint, &str)]) -> shown::Held {
         let mut held = shown::Held::default();
         let mut own: BTreeMap<String, ((i64, SchemaPrint), Schema)> = BTreeMap::new();
@@ -1048,6 +1065,7 @@ impl Device {
     /// A message of another app that reaches the device from that app itself, in a live
     /// connection or, with `file`, in a file of that app; `text` is the writer schema of
     /// a `DATA`. What the device did with it, and what it sends its siblings.
+    #[cfg(feature = "conformance")]
     pub(crate) fn take(
         &mut self,
         m: &[u8],
@@ -1192,6 +1210,7 @@ impl Device {
 
     /// The outcome that the answering device reports for a `DATA` with a higher version
     /// than its receiver's version, and the names of the fields it kept (section 22.2).
+    #[cfg(feature = "conformance")]
     fn answered(
         &self,
         serial: u64,
@@ -1258,6 +1277,7 @@ impl Device {
     /// What the answering device does with the owner's changes when a `DELETE` or a
     /// `WITHDRAW` meets them (section 22.2): it sets a keep, or tidies the layer. Whether
     /// it set the keep.
+    #[cfg(feature = "conformance")]
     fn owner_decides(&mut self, r: (u64, Id), choice: OnDelete) -> Result<bool, Fault> {
         let own = self.layers.get(&r).map(|l| l.full.clone());
         let mine = owner_values(own.as_ref());
@@ -1294,6 +1314,7 @@ impl Device {
 
     /// A change of the user to a record of the sender that has the key `signer`: whether
     /// the device makes it, and what it sends.
+    #[cfg(feature = "conformance")]
     pub(crate) fn layer_change(
         &mut self,
         signer: &Key,
@@ -1313,6 +1334,7 @@ impl Device {
 
     /// One change of section 21.2 to the owner's layer of a received record, with its two
     /// stamps; whether the device could make it.
+    #[cfg(feature = "conformance")]
     fn layer_step(&mut self, r: (u64, Id), action: &LayerAction) -> bool {
         let rec = self
             .senders
@@ -1454,6 +1476,7 @@ impl Device {
     /// The device's own writer schema of the extension type `name`: of the schemas with
     /// the full name, the one of the highest `axt.version`, then of the highest
     /// fingerprint.
+    #[cfg(feature = "conformance")]
     fn own_extension(&self, name: &str) -> Option<SchemaPrint> {
         self.schemas
             .iter()
@@ -1465,6 +1488,7 @@ impl Device {
     /// The owner's first change within an extension: the extension as the record shows
     /// it after the change, as a copy in its element part, which stays if the sender
     /// removes it (section 25.7).
+    #[cfg(feature = "conformance")]
     fn copy_extensions(
         &self,
         r: (u64, Id),
@@ -1569,6 +1593,7 @@ impl Device {
     }
 
     /// The user forgets a known sender (section 20.5).
+    #[cfg(feature = "conformance")]
     pub(crate) fn forget(&mut self, key: &Key) -> Sent {
         let Some(serial) = self.sender_of(key) else {
             return Vec::new();
@@ -1617,6 +1642,7 @@ impl Device {
 
     /// What the device holds of the sender that has the key, and of its record with the
     /// id, in the form of `spec/conformance.md`, section 5.14.
+    #[cfg(feature = "conformance")]
     pub(crate) fn query_received(&self, key: &Key, id: Option<&str>) -> Json {
         let requests: Map<String, Json> = self
             .requests
