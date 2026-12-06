@@ -3,7 +3,6 @@
 //! 17.2 and 22.2), the owner's layer of a received record (section 21), and forgetting a
 //! sender (section 20.5).
 
-#[cfg(feature = "conformance")]
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -16,17 +15,13 @@ use crate::envelope::{self, Envelope, Kind, RecordRef};
 use crate::error::ErrorCode;
 use crate::limits::{ENVELOPE_SCHEMA, ENVELOPE_SCHEMA_DEPTH};
 use crate::manifest::check_manifest;
-#[cfg(feature = "conformance")]
 use crate::node::next_stamp;
-#[cfg(feature = "conformance")]
 use crate::records::element_lists_of;
 use crate::schema::Schema;
 use crate::schemas::axt_schema;
-#[cfg(feature = "conformance")]
 use crate::shown::{self, Keep};
 use crate::signing::verify_live_message;
 use crate::sync::SchemaPrint;
-#[cfg(feature = "conformance")]
 use crate::sync::{FieldState, Removal, State, can_begin_change};
 use crate::value::Value;
 #[cfg(feature = "conformance")]
@@ -35,7 +30,6 @@ use crate::value::hex;
 use super::senders::{Received, Sender, keep_record, kind_of};
 use super::wire::{self, read_body, sha, uuid_key};
 use super::{AckEntry, Device, Early, Fault, Held, Id, Part, Receipt, Ref, Reject, parts, reject};
-#[cfg(feature = "conformance")]
 use super::{Full, OnDelete, Sent};
 
 /// The kinds of messages a sibling forwards (section 18.2).
@@ -104,6 +98,18 @@ struct Inner {
     envelope: Envelope,
     schema: Option<Schema>,
     text: Option<String>,
+}
+
+/// The message inside the `FORWARD` `m`, as it was signed, and for a `DATA` the text
+/// of its writer schema; `None` for any other message.
+pub(crate) fn forwarded(m: &[u8]) -> Option<(Vec<u8>, Option<String>)> {
+    let envelope = envelope::decode_message(m).ok()?;
+    if envelope.kind != Kind::Forward {
+        return None;
+    }
+    let d = read_body(Kind::Forward, &envelope.body)?;
+    let inner = inner_message(&d).ok()?;
+    Some((inner.raw, inner.text))
 }
 
 /// Steps 7 to 11 of section 18.3 on the body of a `FORWARD`: the envelope of the message
@@ -236,7 +242,6 @@ fn stands_over(raw: &[u8], text: Option<&str>, kept: &Received) -> bool {
 }
 
 /// The field states of an owner's layer that hold an owner's value (section 17.1).
-#[cfg(feature = "conformance")]
 fn owner_values(layer: Option<&Full>) -> BTreeMap<String, FieldState> {
     layer
         .map(|l| {
@@ -251,14 +256,12 @@ fn owner_values(layer: Option<&Full>) -> BTreeMap<String, FieldState> {
 }
 
 /// Whether the owner's removal stands (section 21.1).
-#[cfg(feature = "conformance")]
 fn owner_deleted(layer: Option<&Full>) -> bool {
     layer.is_some_and(|l| l.state.removal.is_some_and(|r| r.stands))
 }
 
 /// Whether two values of a field are the same value, each decoded with the schema it
 /// was written with (section 22.2).
-#[cfg(feature = "conformance")]
 fn same_value(name: &str, a: &[u8], a_schema: &Schema, b: &[u8], b_schema: &Schema) -> bool {
     let (Some(one), Some(other)) = (a_schema.field_schema(name), b_schema.field_schema(name))
     else {
@@ -270,8 +273,21 @@ fn same_value(name: &str, a: &[u8], a_schema: &Schema, b: &[u8], b_schema: &Sche
     }
 }
 
+/// What a device shows of a received record for the app: the full name of its type, and
+/// the value it shows with its writer schema, `None` for a deleted record.
+pub(crate) struct ShownRecord {
+    pub(crate) type_name: Option<String>,
+    pub(crate) value: Option<(Schema, Value)>,
+}
+
 /// A message of another app taken by the device itself: what it did with it.
-#[cfg(feature = "conformance")]
+#[cfg_attr(
+    not(feature = "conformance"),
+    expect(
+        dead_code,
+        reason = "the node's own path gives the outcome in live use"
+    )
+)]
 pub(crate) enum Taken {
     /// An addition, a removal, a `MANIFEST` or a `PROPOSAL`: whether it took it.
     Kept(bool),
@@ -283,21 +299,21 @@ pub(crate) enum Taken {
 }
 
 /// A change of the user to the owner's layer of a received record (section 21.2).
-#[cfg(feature = "conformance")]
 #[derive(Debug, Clone)]
 pub(crate) enum LayerAction {
     Set(BTreeMap<String, Vec<u8>>),
     Discard(Vec<String>),
     Delete,
+    #[cfg(feature = "conformance")]
     TakeBack,
     Keep,
+    #[cfg(feature = "conformance")]
     GiveUp,
 }
 
 impl Device {
     /// The schemas a device holds to show a received record: its own, and those of the
     /// record's messages.
-    #[cfg(feature = "conformance")]
     fn shown_schemas(&self, extra: &[(SchemaPrint, &str)]) -> shown::Held {
         let mut held = shown::Held::default();
         let mut own: BTreeMap<String, ((i64, SchemaPrint), Schema)> = BTreeMap::new();
@@ -1065,7 +1081,6 @@ impl Device {
     /// A message of another app that reaches the device from that app itself, in a live
     /// connection or, with `file`, in a file of that app; `text` is the writer schema of
     /// a `DATA`. What the device did with it, and what it sends its siblings.
-    #[cfg(feature = "conformance")]
     pub(crate) fn take(
         &mut self,
         m: &[u8],
@@ -1092,6 +1107,8 @@ impl Device {
             let took = self.manifest_of(signer, &envelope.body, m, None, !file)?;
             return Ok((Taken::Kept(took), self.send_due()?));
         }
+        // The node passes no `PROPOSAL` on in live use (axtrs-29).
+        #[cfg(feature = "conformance")]
         if kind == Kind::Proposal {
             return self.take_proposal(m, serial);
         }
@@ -1210,7 +1227,6 @@ impl Device {
 
     /// The outcome that the answering device reports for a `DATA` with a higher version
     /// than its receiver's version, and the names of the fields it kept (section 22.2).
-    #[cfg(feature = "conformance")]
     fn answered(
         &self,
         serial: u64,
@@ -1277,7 +1293,6 @@ impl Device {
     /// What the answering device does with the owner's changes when a `DELETE` or a
     /// `WITHDRAW` meets them (section 22.2): it sets a keep, or tidies the layer. Whether
     /// it set the keep.
-    #[cfg(feature = "conformance")]
     fn owner_decides(&mut self, r: (u64, Id), choice: OnDelete) -> Result<bool, Fault> {
         let own = self.layers.get(&r).map(|l| l.full.clone());
         let mine = owner_values(own.as_ref());
@@ -1314,7 +1329,6 @@ impl Device {
 
     /// A change of the user to a record of the sender that has the key `signer`: whether
     /// the device makes it, and what it sends.
-    #[cfg(feature = "conformance")]
     pub(crate) fn layer_change(
         &mut self,
         signer: &Key,
@@ -1334,7 +1348,6 @@ impl Device {
 
     /// One change of section 21.2 to the owner's layer of a received record, with its two
     /// stamps; whether the device could make it.
-    #[cfg(feature = "conformance")]
     fn layer_step(&mut self, r: (u64, Id), action: &LayerAction) -> bool {
         let rec = self
             .senders
@@ -1350,6 +1363,7 @@ impl Device {
                     return false;
                 }
             }
+            #[cfg(feature = "conformance")]
             LayerAction::GiveUp if full.keep.is_none_or(|k| k.given_up) => return false,
             _ => {}
         }
@@ -1412,11 +1426,19 @@ impl Device {
                     );
                 }
             }
-            LayerAction::Delete | LayerAction::TakeBack => {
+            LayerAction::Delete => {
                 removal = Some(Removal {
                     stamp: first,
                     device: self.key,
-                    stands: matches!(action, LayerAction::Delete),
+                    stands: true,
+                });
+            }
+            #[cfg(feature = "conformance")]
+            LayerAction::TakeBack => {
+                removal = Some(Removal {
+                    stamp: first,
+                    device: self.key,
+                    stands: false,
                 });
             }
             LayerAction::Keep => {
@@ -1431,6 +1453,7 @@ impl Device {
                     given_up: false,
                 });
             }
+            #[cfg(feature = "conformance")]
             LayerAction::GiveUp => {
                 keep = keep.map(|k| Keep {
                     stamp: first,
@@ -1476,7 +1499,6 @@ impl Device {
     /// The device's own writer schema of the extension type `name`: of the schemas with
     /// the full name, the one of the highest `axt.version`, then of the highest
     /// fingerprint.
-    #[cfg(feature = "conformance")]
     fn own_extension(&self, name: &str) -> Option<SchemaPrint> {
         self.schemas
             .iter()
@@ -1488,7 +1510,6 @@ impl Device {
     /// The owner's first change within an extension: the extension as the record shows
     /// it after the change, as a copy in its element part, which stays if the sender
     /// removes it (section 25.7).
-    #[cfg(feature = "conformance")]
     fn copy_extensions(
         &self,
         r: (u64, Id),
@@ -1590,6 +1611,193 @@ impl Device {
                 kept_fields: Vec::new(),
             });
         }
+    }
+
+    /// The record the device shows of the record `key` of the sender `serial` (section
+    /// 22.1), its fields, the schemas it holds to show it, and the fingerprint of the
+    /// body the fields come from.
+    fn shown_of(
+        &self,
+        serial: u64,
+        key: Id,
+    ) -> (
+        shown::Shown,
+        BTreeMap<String, shown::ShownField>,
+        shown::Held,
+        Option<SchemaPrint>,
+    ) {
+        let sender = self.senders.get(&serial);
+        let rec = sender.and_then(|s| s.records.get(&key));
+        let layer = self.layers.get(&(serial, key));
+        let body_of = |r: &Received| -> Option<shown::Body> {
+            let schema = Schema::parse(r.schema.as_deref()?).ok()?;
+            Some(shown::Body {
+                values: r.values.iter().cloned().collect(),
+                schema: schema.fingerprint().0,
+            })
+        };
+        let sender_layer = rec.map(|rec| {
+            if rec.there {
+                shown::SenderLayer::There(body_of(rec).unwrap_or(shown::Body {
+                    values: BTreeMap::new(),
+                    schema: [0; 8],
+                }))
+            } else {
+                shown::SenderLayer::Tombstone {
+                    version: rec.version,
+                    beside: rec.beside.as_deref().and_then(body_of),
+                }
+            }
+        });
+        let mut extra: Vec<(SchemaPrint, &str)> = sender
+            .map(|s| s.schemas.iter().map(|(p, t)| (*p, t.as_str())).collect())
+            .unwrap_or_default();
+        for r in rec.into_iter().chain(rec.and_then(|r| r.beside.as_deref())) {
+            if let Some(t) = r.schema.as_deref()
+                && let Ok(s) = Schema::parse(t)
+            {
+                extra.push((s.fingerprint().0, t));
+            }
+        }
+        let held = self.shown_schemas(&extra);
+        let shown_layer = layer.map(|l| shown::Layer {
+            state: l.full.state.clone(),
+            keep: l.full.keep,
+        });
+        let (state, fields) = shown::shown(sender_layer.as_ref(), shown_layer.as_ref(), &held);
+        let base = match &sender_layer {
+            Some(shown::SenderLayer::There(body)) => Some(body.schema),
+            Some(shown::SenderLayer::Tombstone { beside, .. }) => beside.as_ref().map(|b| b.schema),
+            None => None,
+        };
+        (state, fields, held, base)
+    }
+
+    /// What the device shows of the record `id` of the sender whose first key is
+    /// `origin`, for the app: `None` for a record of no known sender, or one it shows
+    /// nothing of.
+    pub(crate) fn shown_received(&self, origin: &Key, id: &str) -> Option<ShownRecord> {
+        let serial = self.sender_of(origin)?;
+        let key = uuid_key(id)?;
+        let (state, fields, held, base) = self.shown_of(serial, key);
+        let type_name = self
+            .senders
+            .get(&serial)
+            .and_then(|s| s.records.get(&key))
+            .and_then(|r| r.type_name.clone())
+            .or_else(|| self.layers.get(&(serial, key)).map(|l| l.type_name.clone()));
+        let value = match state {
+            shown::Shown::None => return None,
+            shown::Shown::DeletedByOwner | shown::Shown::DeletedBySender => None,
+            shown::Shown::There | shown::Shown::Kept => {
+                let print = base?;
+                let writer = held.writers.get(&print)?;
+                let mut datum = Vec::new();
+                for name in writer.field_names() {
+                    let f = fields.get(&name)?;
+                    if f.schema == print {
+                        datum.extend_from_slice(&f.value);
+                    } else {
+                        let from = held.writers.get(&f.schema)?.field_schema(&name)?;
+                        let to = writer.field_schema(&name)?;
+                        datum.extend(to.encode_datum(&from.decode_datum(&f.value).ok()?).ok()?);
+                    }
+                }
+                Some((writer.clone(), writer.decode_datum(&datum).ok()?))
+            }
+        };
+        Some(ShownRecord { type_name, value })
+    }
+
+    /// An accepted key of a known sender of the node, with the current and the removed
+    /// keys of that sender, becomes or stays a known sender of the device, known by its
+    /// own user (section 19.2).
+    pub(crate) fn meet(&mut self, current: &BTreeSet<Key>, removed: &BTreeSet<Key>) {
+        let serial = match current
+            .iter()
+            .chain(removed)
+            .find_map(|k| self.sender_of(k))
+        {
+            Some(serial) => serial,
+            None => match current.first() {
+                Some(first) => self.new_sender(*first),
+                None => return,
+            },
+        };
+        let name = serial.to_string();
+        if let Some(known) = self.book.senders.iter_mut().find(|k| k.name == name) {
+            known.removed.extend(removed.iter().copied());
+            known.current.extend(current.iter().copied());
+            let gone = known.removed.clone();
+            known.current.retain(|k| !gone.contains(k));
+        }
+        if let Some(sender) = self.senders.get_mut(&serial) {
+            sender.known_by = None;
+        }
+    }
+
+    /// The node gives the outcomes toward other apps itself: what the device would
+    /// acknowledge to them is dropped (axtrs-29).
+    pub(crate) fn drop_app_acks(&mut self) {
+        self.app_acks.clear();
+    }
+
+    /// The owner gives the received record `id` of the sender that has the key `signer`
+    /// the value `value`, of the writer schema of the sender's layer: the fields whose
+    /// values differ from the sender's become the owner's values (section 21.2). A list
+    /// merged per element is left as it is. Whether the device made a change, and what
+    /// it sends.
+    pub(crate) fn owner_set(
+        &mut self,
+        signer: &Key,
+        id: &str,
+        value: &Value,
+    ) -> Result<(bool, Sent), Fault> {
+        let (Some(serial), Some(key)) = (self.sender_of(signer), uuid_key(id)) else {
+            return Err(reject(
+                ErrorCode::RecordIdInvalid,
+                "a record of no known sender",
+            ));
+        };
+        let Some(rec) = self
+            .senders
+            .get(&serial)
+            .and_then(|s| s.records.get(&key))
+            .filter(|r| r.there)
+            .cloned()
+        else {
+            return Err(reject(
+                ErrorCode::RecordIdInvalid,
+                "the record is not there",
+            ));
+        };
+        let writer = rec
+            .schema
+            .as_deref()
+            .and_then(|t| Schema::parse(t).ok())
+            .ok_or_else(|| reject(ErrorCode::SchemaUnknown, "no writer schema of the record"))?;
+        let lists = element_lists_of(&writer);
+        let mut changed = BTreeMap::new();
+        for name in writer.field_names() {
+            if lists.contains_key(&name) {
+                continue;
+            }
+            let (Some(field), Some(schema)) = (value.field(&name), writer.field_schema(&name))
+            else {
+                continue;
+            };
+            let bytes = schema
+                .encode_datum(field)
+                .map_err(|e| reject(ErrorCode::ValueInvalid, &format!("{name}: {e}")))?;
+            let theirs = rec.values.iter().find(|(n, _)| *n == name).map(|(_, v)| v);
+            if theirs != Some(&bytes) {
+                changed.insert(name, bytes);
+            }
+        }
+        if changed.is_empty() {
+            return Ok((false, Vec::new()));
+        }
+        self.layer_change(signer, id, &LayerAction::Set(changed))
     }
 
     /// The user forgets a known sender (section 20.5).
@@ -1755,44 +1963,7 @@ impl Device {
                 "siblings": siblings,
             })
         }));
-        let body_of = |r: &Received| -> Option<shown::Body> {
-            let schema = Schema::parse(r.schema.as_deref()?).ok()?;
-            Some(shown::Body {
-                values: r.values.iter().cloned().collect(),
-                schema: schema.fingerprint().0,
-            })
-        };
-        let sender_layer = rec.map(|rec| {
-            if rec.there {
-                shown::SenderLayer::There(body_of(rec).unwrap_or(shown::Body {
-                    values: BTreeMap::new(),
-                    schema: [0; 8],
-                }))
-            } else {
-                shown::SenderLayer::Tombstone {
-                    version: rec.version,
-                    beside: rec.beside.as_deref().and_then(body_of),
-                }
-            }
-        });
-        let mut extra: Vec<(SchemaPrint, &str)> = sender
-            .schemas
-            .iter()
-            .map(|(p, t)| (*p, t.as_str()))
-            .collect();
-        for r in rec.into_iter().chain(rec.and_then(|r| r.beside.as_deref())) {
-            if let Some(t) = r.schema.as_deref()
-                && let Ok(s) = Schema::parse(t)
-            {
-                extra.push((s.fingerprint().0, t));
-            }
-        }
-        let held = self.shown_schemas(&extra);
-        let shown_layer = layer.map(|l| shown::Layer {
-            state: l.full.state.clone(),
-            keep: l.full.keep,
-        });
-        let (state, fields) = shown::shown(sender_layer.as_ref(), shown_layer.as_ref(), &held);
+        let (state, fields, _, _) = self.shown_of(serial, record_key);
         let fields: Map<String, Json> = fields
             .into_iter()
             .map(|(name, f)| {

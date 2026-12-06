@@ -9,9 +9,10 @@
 //! Between two steps the app's store keeps it (`stored`): the node reads it at the
 //! beginning of each step and writes back what changed in the step's transaction, and
 //! the conformance adapter (`siblings`) does the same after each step of a session. The
-//! node takes the changes of its user and the messages of the live connections to the
-//! other devices of its set; the records of other apps, their forwards and the owner's
-//! layers are taken in the adapter only so far.
+//! node takes the changes of its user, the messages of the live connections to the
+//! other devices of its set, the messages of other apps that its own path processed, and
+//! the owner's changes of their records; proposals of other apps and the owner's
+//! discard, taking back, keep and giving up are taken in the adapter only so far.
 
 mod others;
 mod parts;
@@ -35,7 +36,6 @@ use crate::limits::{
     PROTOCOL_ACK_RECORDS, PROTOCOL_ERROR_RECORD_ID, PROTOCOL_OFFER_TYPES, SYNC_CHANGE_FIELD_NAME,
     SYNC_CHANGE_FIELDS, SYNC_CHANGE_TYPE,
 };
-#[cfg(feature = "conformance")]
 use crate::limits::{TRANSPORTS_HOLDING, TRANSPORTS_LONGEST_HOLDING};
 use crate::manifest::check_manifest;
 use crate::node::next_stamp;
@@ -50,7 +50,8 @@ use crate::type_description::TypeDescription;
 use crate::value::{Value, hex};
 
 #[cfg(feature = "conformance")]
-pub(crate) use others::{LayerAction, Taken};
+pub(crate) use others::Taken;
+pub(crate) use others::{LayerAction, ShownRecord, forwarded};
 use senders::Sender;
 #[cfg(feature = "conformance")]
 pub(crate) use senders::{KeptInput, KnownInput, LayerInput};
@@ -67,15 +68,12 @@ pub(crate) type Hash = [u8; 32];
 type Day = i64;
 
 /// A seconds-long day (section 10.1).
-#[cfg(feature = "conformance")]
 const DAY_SECONDS: i64 = 86_400;
 
 /// How many days a device keeps a `CHANGE` or a `FORWARD` it sent (section 10.1).
-#[cfg(feature = "conformance")]
 const KEEP_DAYS: i64 = TRANSPORTS_LONGEST_HOLDING / DAY_SECONDS;
 
 /// The holding time of a relay in days.
-#[cfg(feature = "conformance")]
 const HOLDING_DAYS: i64 = TRANSPORTS_HOLDING / DAY_SECONDS;
 
 /// A record of the set by its id, or an owner's layer by the serial of its sender and
@@ -449,6 +447,21 @@ impl From<Error> for Fault {
     }
 }
 
+impl Fault {
+    /// The error of the library that the fault is for the app: a rejection as an AXT
+    /// error of its code.
+    pub(crate) fn into_error(self) -> Error {
+        match self {
+            Self::Fail(e) => e,
+            Self::Reject(r) => Error::Axt {
+                code: r.code,
+                message: r.detail,
+                field: r.field,
+            },
+        }
+    }
+}
+
 impl From<Reject> for Fault {
     fn from(r: Reject) -> Self {
         Self::Reject(r)
@@ -465,7 +478,6 @@ fn reject(code: ErrorCode, detail: &str) -> Fault {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OnDelete {
     Delete,
-    #[cfg(feature = "conformance")]
     Keep,
 }
 
@@ -491,7 +503,6 @@ static EXAMPLE_DESCRIPTIONS: LazyLock<HashMap<String, Value>> = LazyLock::new(||
 
 /// The schemas of the example types by their fingerprints, which a device holds to show
 /// a received record.
-#[cfg(feature = "conformance")]
 static EXAMPLE_SCHEMAS: LazyLock<BTreeMap<SchemaPrint, String>> = LazyLock::new(|| {
     EXAMPLE_DESCRIPTIONS
         .keys()
@@ -626,6 +637,9 @@ pub(crate) struct Device {
     manifests: BTreeMap<Key, (i64, Vec<u8>)>,
     passing: Vec<(Key, Vec<u8>)>,
     day: Day,
+    /// The day of the node's clock, counted from 1970-01-01, up to which days have
+    /// passed for the device; `None` before the first step of the node.
+    clock_day: Option<Day>,
     now_ms: i64,
     r: VecDeque<u16>,
     /// Whether the device takes new ids and random parts where its queues are empty;
@@ -723,6 +737,7 @@ impl Device {
             manifests: BTreeMap::new(),
             passing: Vec::new(),
             day: 0,
+            clock_day: None,
             now_ms: 0,
             r: VecDeque::new(),
             fresh: false,
@@ -1696,7 +1711,6 @@ impl Device {
     }
 
     /// `n` days pass in which nothing reaches the device (sections 10.1, 10.3 and 11.3).
-    #[cfg(feature = "conformance")]
     pub(crate) fn days(&mut self, n: i64) -> Result<Sent, Error> {
         self.day = self.day.saturating_add(n);
         let day = self.day;
@@ -1745,6 +1759,66 @@ impl Device {
         }
         out.extend(self.send_due()?);
         Ok(out)
+    }
+
+    /// The node's clock is at the day `today`, counted from 1970-01-01: the whole days
+    /// since its last step pass for the device (sections 10.1, 10.3 and 11.3). Its first
+    /// step, and a clock that went back, pass none.
+    pub(crate) fn pass_days_to(&mut self, today: Day) -> Result<Sent, Error> {
+        let Some(last) = self.clock_day else {
+            self.clock_day = Some(today);
+            return Ok(Vec::new());
+        };
+        let n = today.saturating_sub(last);
+        if n <= 0 {
+            return Ok(Vec::new());
+        }
+        self.clock_day = Some(today);
+        self.days(n)
+    }
+
+    /// Another app reports `STALE` with the receiver's version `receiver_version` for
+    /// the record `id` of the set (section 5.3): the device counts it as a stamp it has
+    /// seen, and when it is above the highest version the device knows of the record,
+    /// takes a new state stamp for it at once, which goes to its siblings in a `CHANGE`;
+    /// the next message to the other app carries it. Where it can take no stamp or may
+    /// not send the record, it keeps the version to pass.
+    pub(crate) fn stale_of(&mut self, id: &str, receiver_version: i64) -> Result<Sent, Error> {
+        let Some(key) = uuid_key(id) else {
+            return Ok(Vec::new());
+        };
+        let r = self.draw();
+        let Some(held) = self.records.get(&key) else {
+            return Ok(Vec::new());
+        };
+        let may_send = !held.incomplete && !self.held_back(held);
+        let after = sync::stale(
+            sync::Stale {
+                receiver_version,
+                state_stamp: held.full.state.state_stamp,
+                sibling_stamp: held.sibling_stamp,
+                to_pass: held.to_pass,
+                counted: false,
+                // The new state stamp is taken at once, as axt-dart does (axtrs-29).
+                sibling: false,
+                may_send,
+            },
+            self.now_ms,
+            self.highest,
+            r,
+        );
+        self.highest = after.highest;
+        let Some(held) = self.records.get_mut(&key) else {
+            return Ok(Vec::new());
+        };
+        held.to_pass = after.to_pass;
+        let Some(stamp) = after.resend else {
+            return Ok(Vec::new());
+        };
+        held.full.state.state_stamp = Some(stamp);
+        let parts = held.full.parts();
+        self.due_for(Ref::Record(key), &parts, None);
+        self.send_due()
     }
 
     /// The acknowledgements the device owes, in `ACK` messages of up to 4,096 entries
@@ -1812,7 +1886,6 @@ impl Device {
 
     /// A record message of a file whose sender is the device's own set, with the writer
     /// schema of the file: whether the device takes the record, and what it sends.
-    #[cfg(feature = "conformance")]
     pub(crate) fn file_record(
         &mut self,
         m: &[u8],
@@ -2693,7 +2766,6 @@ impl Device {
     /// Whether the device must not send a `DATA` of the record to another app because it
     /// holds a field state of unknown age of it while a request of its own is open
     /// (sections 5.1 and 12.1).
-    #[cfg(feature = "conformance")]
     fn held_back(&self, held: &Held) -> bool {
         let unknown = held.full.state.fields.values().any(|f| f.stamp == -1);
         let waiting = !self.requests.is_empty() && !self.answered;

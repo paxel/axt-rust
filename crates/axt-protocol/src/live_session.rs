@@ -239,6 +239,8 @@ pub(crate) struct LiveApp {
     answered: Vec<(String, bool)>,
     /// The outcomes of the app's record messages taken: the id, the version, the outcome.
     acked: Vec<(String, i64, Outcome)>,
+    /// The records reported `STALE`, with the receiver's version.
+    stale: Vec<(String, i64)>,
 }
 
 impl LiveApp {
@@ -290,6 +292,7 @@ impl LiveApp {
             accepted_descriptions: Vec::new(),
             answered: Vec::new(),
             acked: Vec::new(),
+            stale: Vec::new(),
         })
     }
 
@@ -357,6 +360,22 @@ impl LiveApp {
     pub(crate) fn held_of(&self, key: &str) -> Option<(&HeldRecord, Option<&Value>)> {
         let held = self.held.get(key)?;
         Some((held, self.values.get(key).and_then(Option::as_ref)))
+    }
+
+    /// The text of the writer schema of the current offer whose fingerprint heads the
+    /// body of a `DATA`.
+    pub(crate) fn writer_text(&self, body: &[u8]) -> Option<String> {
+        let (fingerprint, _) = split_single_object(body)?;
+        self.current
+            .values()
+            .find(|c| c.schema.fingerprint().0 == fingerprint)
+            .map(|c| c.text.clone())
+    }
+
+    /// The records for which the other app reported `STALE` since it was last asked,
+    /// with the receiver's version of each (`spec/sync.md`, section 5.3).
+    pub(crate) fn take_stale(&mut self) -> Vec<(String, i64)> {
+        std::mem::take(&mut self.stale)
     }
 
     /// The writer schema of the current offer of `type_name`.
@@ -896,6 +915,7 @@ impl LiveApp {
         let records = list(&body, "records")?;
         let mut seen = HashSet::new();
         let mut taken = Vec::new();
+        let mut stale = Vec::new();
         for entry in records {
             let key =
                 record_key(text(entry, "id")?).ok_or_else(|| reject(ErrorCode::InvalidMessage))?;
@@ -924,6 +944,9 @@ impl LiveApp {
                 return Err(reject(ErrorCode::InvalidMessage));
             }
             let outcome = outcome_of(outcome).ok_or_else(|| reject(ErrorCode::InvalidMessage))?;
+            if outcome == Outcome::Stale {
+                stale.push((text(entry, "id")?.to_owned(), receiver_version));
+            }
             taken.push((
                 slot(&key, version),
                 outcome,
@@ -934,6 +957,7 @@ impl LiveApp {
         if records.is_empty() || records.len() > PROTOCOL_ACK_RECORDS {
             return Err(reject(ErrorCode::InvalidMessage));
         }
+        self.stale.extend(stale);
         for (slot, outcome, id, version) in taken {
             let had = self.outcomes.get(&slot).copied();
             let stands = match had {

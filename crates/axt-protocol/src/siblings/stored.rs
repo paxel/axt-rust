@@ -151,6 +151,8 @@ struct DeviceEntry {
     answered: bool,
     restored: bool,
     day: Day,
+    #[serde(default)]
+    clock_day: Option<Day>,
 }
 
 /// An acknowledgement an owner's layer waits for: the key, the id, the version and
@@ -330,6 +332,7 @@ impl Device {
                 answered: self.answered,
                 restored: self.restored,
                 day: self.day,
+                clock_day: self.clock_day,
             })?,
         );
         for (i, known) in self.book.senders.iter().enumerate() {
@@ -495,6 +498,7 @@ impl Device {
             manifests: BTreeMap::new(),
             passing: t.passing,
             day: 0,
+            clock_day: None,
             now_ms: t.now_ms,
             r: t.r,
             fresh: t.fresh,
@@ -571,6 +575,7 @@ impl Device {
                 self.answered = d.answered;
                 self.restored = d.restored;
                 self.day = d.day;
+                self.clock_day = d.clock_day;
             }
             // The keys sort in the order of the senders.
             "known" => self.book.senders.push(read_as::<KnownSender>(key, bytes)?),

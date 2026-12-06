@@ -1603,6 +1603,7 @@ impl<S: Store> Runner<S> {
     /// well within `protocol.ack_wait`, and the events of the app of the connection.
     fn after_messages(&mut self) {
         let mut events = Vec::new();
+        let stale;
         {
             let mut inner = lock(&self.inner);
             let accepted = inner.accepted;
@@ -1628,6 +1629,7 @@ impl<S: Store> Runner<S> {
                     accepted,
                 });
             }
+            stale = live.take_stale();
             for (id, version, outcome) in live.take_acked() {
                 events.push(ConnectionEvent::Acknowledged {
                     id,
@@ -1640,6 +1642,20 @@ impl<S: Store> Runner<S> {
                 events.push(ConnectionEvent::ErrorReceived { code: code.clone() });
             }
             self.errors_seen = errors.len();
+        }
+        if !stale.is_empty() {
+            // A STALE reaches the state of the set's record (`spec/sync.md`, section
+            // 5.3); the next send carries the new version.
+            let mut node = lock(&self.node);
+            for (id, receiver_version) in stale {
+                if let Err(e) = node.stale(&id, receiver_version) {
+                    events.push(ConnectionEvent::Failed {
+                        message: e.to_string(),
+                    });
+                    lock(&self.inner).close = true;
+                    break;
+                }
+            }
         }
         for event in events {
             self.event(event);

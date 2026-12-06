@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 
+use super::others::{TAKEN, take_in_device};
 use super::{
     AxtNode, OutgoingRecord, RecordChange, RecordChangeKind, Signer, Store, axt_body, index,
     keep_received, load_held, load_own_set, load_receiver, now_ms, receive_chain_with_own_set,
@@ -124,6 +125,8 @@ impl<S: Store> AxtNode<S> {
                 key,
             ))
         });
+        let context = self.device_context();
+        let mut stepped = None;
         let Some((sender_key, id, key)) = record else {
             if envelope::decode_message(message).is_ok_and(|e| e.kind == Kind::Offer) {
                 // The descriptions of the types it accepts are kept with the answer.
@@ -133,7 +136,26 @@ impl<S: Store> AxtNode<S> {
                     Ok(received)
                 });
             }
-            return live.receive(message);
+            let Some(envelope) = envelope::decode_message(message)
+                .ok()
+                .filter(|e| TAKEN.contains(&e.kind))
+            else {
+                return live.receive(message);
+            };
+            // A MANIFEST or a message of the chain of a known sender goes to the device
+            // of the set as well (`spec/sync.md`, section 17.2).
+            let received = self.store.transaction(|store| {
+                let received = live.receive(message)?;
+                if let Some(known) = load_receiver(store)?.sender_of_key(&envelope.sender) {
+                    stepped =
+                        take_in_device(store, &context, known, &[(message.to_vec(), None)], false)?;
+                }
+                Ok(received)
+            })?;
+            if let Some(stepped) = stepped {
+                self.stepped(stepped);
+            }
+            return Ok(received);
         };
         let Self { store, readers, .. } = self;
         let mut owes = false;
@@ -157,6 +179,15 @@ impl<S: Store> AxtNode<S> {
                 return Ok(received);
             };
             owes = true;
+            // The device of the set keeps it and forwards it to the siblings, in the
+            // same transaction; the outcome toward the other app stays the node's.
+            let text = envelope::decode_message(message)
+                .ok()
+                .and_then(|e| live.writer_text(&e.body));
+            if let Some(known) = receiver.current_sender_of(&sender_key) {
+                stepped =
+                    take_in_device(store, &context, known, &[(message.to_vec(), text)], false)?;
+            }
             let Some((held, value)) = live.held_of(&key) else {
                 return Ok(received);
             };
@@ -196,6 +227,9 @@ impl<S: Store> AxtNode<S> {
         });
         if result.is_err() && owes {
             live.forget_last_ack();
+        }
+        if let (Ok(_), Some(stepped)) = (&result, stepped) {
+            self.stepped(stepped);
         }
         match result {
             // The app rejected the record: it is reported, not acknowledged.
