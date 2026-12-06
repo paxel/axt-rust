@@ -37,7 +37,9 @@ use crate::relation_index::{HeldRelation, RelationResolver};
 use crate::schema::Schema;
 use crate::sealing;
 use crate::shares::{self, Acked, Owes, Sent};
+use crate::shown::{self, Keep};
 use crate::signing;
+use crate::sync;
 use crate::type_description::TypeDescription;
 use crate::value::Value;
 use crate::zone_rules::{self, Anchor, DateTime, Duration, TzdbZoneRules, WallClock, Zoned};
@@ -181,6 +183,15 @@ fn operation(op: &str) -> Option<Operation> {
         "qr_text" => qr_text,
         "hello_frame" => hello_frame,
         "connection" => connection,
+        "next_stamp" => next_stamp,
+        "change" => sync_change,
+        "merge" => sync_merge,
+        "deleted" => sync_deleted,
+        "begin_stamping" => begin_stamping,
+        "stale" => sync_stale,
+        "pass_version" => pass_version,
+        "withdrawal_stamp" => withdrawal_stamp,
+        "shown" => sync_shown,
         _ => return None,
     })
 }
@@ -2074,6 +2085,361 @@ fn hex(bytes: &[u8]) -> String {
 /// A decoded value in the JSON form of `spec/conformance.md`, section 3.3.
 fn value_json(value: &Value) -> Json {
     value.to_json()
+}
+
+// --- sync (section 5.14) -------------------------------------------------------------------
+
+/// The random part `name` of the input.
+fn random_part(value: Option<&Json>, name: &str) -> Result<u16, Failure> {
+    value
+        .and_then(Json::as_u64)
+        .and_then(|r| u16::try_from(r).ok())
+        .ok_or_else(|| Failure::BadRequest(format!("{name} is no random part")))
+}
+
+/// The random parts of the list `name` of the input.
+fn random_parts(input: &Map<String, Json>, name: &str) -> Result<Vec<u16>, Failure> {
+    input
+        .get(name)
+        .and_then(Json::as_array)
+        .ok_or_else(|| Failure::BadRequest(format!("{name} is no list")))?
+        .iter()
+        .map(|r| random_part(Some(r), name))
+        .collect()
+}
+
+/// A State of the input, or `None` for `null`.
+fn sync_state(value: Option<&Json>) -> Result<Option<sync::State>, Failure> {
+    match value {
+        None | Some(Json::Null) => Ok(None),
+        Some(json) => sync::State::from_json(json)
+            .map(Some)
+            .ok_or_else(|| Failure::BadRequest("no State".into())),
+    }
+}
+
+/// The keep of a State of an owner's layer, or `None`.
+fn keep_of(state: Option<&Json>) -> Result<Option<Keep>, Failure> {
+    match state.and_then(|s| s.get("keep")) {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::Object(k)) => Ok(Some(Keep {
+            stamp: required_version(k, "stamp")?,
+            device: key(k.get("device").unwrap_or(&Json::Null))?,
+            version: required_version(k, "version")?,
+            given_up: flag(k, "given_up"),
+        })),
+        Some(_) => Err(Failure::BadRequest("keep is no object".into())),
+    }
+}
+
+/// A State as JSON, with `keep` for one of an owner's layer.
+fn sync_state_json(state: &sync::State, keep: Option<Option<Keep>>) -> Json {
+    let mut json = state.to_json(true);
+    if let (Some(keep), Some(object)) = (keep, json.as_object_mut()) {
+        object.insert(
+            "keep".into(),
+            keep.map_or(Json::Null, |k| {
+                json!({
+                    "stamp": k.stamp.to_string(),
+                    "device": hex(&k.device),
+                    "version": k.version.to_string(),
+                    "given_up": k.given_up,
+                })
+            }),
+        );
+    }
+    json
+}
+
+/// `next_stamp` (section 5.14): the next stamp, or `null`.
+fn next_stamp(input: &Map<String, Json>) -> Result<Json, Failure> {
+    let stamp = crate::node::next_stamp(
+        required_version(input, "highest")?,
+        required_version(input, "now_ms")?,
+        random_part(input.get("r"), "r")?,
+    );
+    Ok(accept(json!({"stamp": text_of(stamp)})))
+}
+
+/// `change` (section 5.14): one change of the device's user.
+fn sync_change(input: &Map<String, Json>) -> Result<Json, Failure> {
+    let state = sync_state(input.get("state"))?;
+    let values = || -> Result<BTreeMap<String, Vec<u8>>, Failure> {
+        object(input, "values")?
+            .iter()
+            .map(|(name, v)| Ok((name.clone(), bytes(Some(v))?)))
+            .collect()
+    };
+    let action = match string(input, "action")? {
+        "create" => sync::Action::Create(values()?),
+        "set" => sync::Action::Set(values()?),
+        "delete" => sync::Action::Delete,
+        "take_back" => sync::Action::TakeBack,
+        other => return Err(Failure::BadRequest(format!("no action {other}"))),
+    };
+    let r = random_parts(input, "r")?;
+    let (Some(r0), Some(r1)) = (r.first(), r.get(1)) else {
+        return Err(Failure::BadRequest("r has not two parts".into()));
+    };
+    let changed = sync::change(
+        state.as_ref(),
+        &key(input.get("device").unwrap_or(&Json::Null))?,
+        action,
+        sized(input, "schema")?,
+        sync::Stamping {
+            now_ms: required_version(input, "now_ms")?,
+            now_ms_state: required_version(input, "now_ms_state")?,
+            highest: required_version(input, "highest")?,
+            r: [*r0, *r1],
+        },
+        version_text(input, "to_pass")?,
+    )
+    .map_err(|why| Failure::BadRequest(format!("a change a device does not make: {why:?}")))?;
+    Ok(accept(json!({
+        "made": changed.made,
+        "state": changed.state.map_or(Json::Null, |s| s.to_json(true)),
+        "highest": changed.highest.to_string(),
+        "to_pass": text_of(changed.to_pass),
+    })))
+}
+
+/// `merge` (section 5.14): the merge of two states on one device.
+fn sync_merge(input: &Map<String, Json>) -> Result<Json, Failure> {
+    let own_json = input.get("own").filter(|j| !j.is_null());
+    let other_json = input.get("other");
+    let own = sync_state(own_json)?;
+    let other = sync_state(other_json)?.ok_or_else(|| Failure::BadRequest("no other".into()))?;
+    let layer = match own_json {
+        Some(own) => own.get("keep").is_some(),
+        None => other_json.and_then(|o| o.get("keep")).is_some(),
+    };
+    let merged = sync::merge(own.as_ref(), &other);
+    let own_keep = keep_of(own_json)?;
+    let other_keep = keep_of(other_json)?;
+    let keep_taken =
+        other_keep.is_some_and(|theirs| own_keep.is_none_or(|mine| theirs.later_than(&mine)));
+    let keep = if keep_taken { other_keep } else { own_keep };
+    let after = sync::after_merge(
+        own.as_ref().map(|s| s.state_stamp),
+        merged.took() || keep_taken,
+        other.seen().max(other_keep.map_or(0, |k| k.stamp)),
+        other.state_stamp,
+        required_version(input, "now_ms")?,
+        required_version(input, "highest")?,
+        random_part(input.get("r"), "r")?,
+        (
+            version_text(input, "sibling_stamp")?,
+            version_text(input, "to_pass")?,
+        ),
+    );
+    let state = sync::State {
+        fields: merged.fields.clone(),
+        removal: merged.removal,
+        state_stamp: after.state_stamp,
+    };
+    let stands: Map<String, Json> = merged
+        .stands
+        .iter()
+        .map(|(name, side)| (name.clone(), json!(side.code())))
+        .collect();
+    Ok(accept(json!({
+        "state": sync_state_json(&state, layer.then_some(keep)),
+        "stands": stands,
+        "removal_taken": merged.removal_taken,
+        "deleted": state.deleted(),
+        "highest": after.highest.to_string(),
+        "sibling_stamp": text_of(after.sibling_stamp),
+        "to_pass": text_of(after.to_pass),
+    })))
+}
+
+/// `deleted` (section 5.14): whether a record is deleted, and its record message.
+fn sync_deleted(input: &Map<String, Json>) -> Result<Json, Failure> {
+    let state =
+        sync_state(input.get("state"))?.ok_or_else(|| Failure::BadRequest("no state".into()))?;
+    let versions = object(input, "versions")?
+        .iter()
+        .map(|(print, version)| {
+            let print: [u8; 8] = unhex(print)?
+                .try_into()
+                .map_err(|_| Failure::BadRequest("a fingerprint is not 8 bytes".into()))?;
+            let version = version
+                .as_i64()
+                .ok_or_else(|| Failure::BadRequest("a version is no integer".into()))?;
+            Ok((print, version))
+        })
+        .collect::<Result<BTreeMap<_, _>, Failure>>()?;
+    let message = sync::record_message(
+        &state,
+        &strings(input, "writer_fields")?,
+        integer(input, "writer_version")?,
+        &versions,
+    );
+    Ok(accept(json!({
+        "deleted": state.deleted(),
+        "message": message.map(|(kind, version)| json!({
+            "kind": match kind {
+                sync::MessageKind::Data => "DATA",
+                sync::MessageKind::Delete => "DELETE",
+            },
+            "version": version.to_string(),
+        })),
+    })))
+}
+
+/// `begin_stamping` (section 5.14): an installation that counted begins to stamp.
+fn begin_stamping(input: &Map<String, Json>) -> Result<Json, Failure> {
+    let states = input
+        .get("states")
+        .and_then(Json::as_array)
+        .ok_or_else(|| Failure::BadRequest("states is no list".into()))?
+        .iter()
+        .map(|s| sync_state(Some(s))?.ok_or_else(|| Failure::BadRequest("no State".into())))
+        .collect::<Result<Vec<_>, Failure>>()?;
+    let (begun, states, highest) = sync::begin_stamping(
+        &key(input.get("device").unwrap_or(&Json::Null))?,
+        &states,
+        required_version(input, "now_ms")?,
+        required_version(input, "highest")?,
+        &random_parts(input, "r")?,
+    );
+    Ok(accept(json!({
+        "begun": begun,
+        "states": states.iter().map(|s| s.to_json(true)).collect::<Vec<_>>(),
+        "highest": highest.to_string(),
+    })))
+}
+
+/// `stale` (section 5.14): what a device does after `STALE` with a higher version.
+fn sync_stale(input: &Map<String, Json>) -> Result<Json, Failure> {
+    let after = sync::stale(
+        sync::Stale {
+            receiver_version: required_version(input, "receiver_version")?,
+            state_stamp: version_text(input, "state_stamp")?,
+            sibling_stamp: version_text(input, "sibling_stamp")?,
+            to_pass: version_text(input, "to_pass")?,
+            counted: flag(input, "counted"),
+            sibling: flag(input, "sibling"),
+            may_send: flag(input, "may_send"),
+        },
+        required_version(input, "now_ms")?,
+        required_version(input, "highest")?,
+        random_part(input.get("r"), "r")?,
+    );
+    Ok(accept(json!({
+        "highest": after.highest.to_string(),
+        "stamps": after.stamps,
+        "to_pass": text_of(after.to_pass),
+        "resend": text_of(after.resend),
+    })))
+}
+
+/// `pass_version` (section 5.14): the version to pass, after the siblings.
+fn pass_version(input: &Map<String, Json>) -> Result<Json, Failure> {
+    let (resend, to_pass, highest) = sync::pass_version(
+        required_version(input, "state_stamp")?,
+        required_version(input, "to_pass")?,
+        flag(input, "may_send"),
+        required_version(input, "now_ms")?,
+        required_version(input, "highest")?,
+        random_part(input.get("r"), "r")?,
+    );
+    Ok(accept(json!({
+        "resend": text_of(resend),
+        "to_pass": text_of(to_pass),
+        "highest": highest.to_string(),
+    })))
+}
+
+/// `withdrawal_stamp` (section 5.14): the stamp of a withdrawal or of a sharing again
+/// at a device that stamps.
+fn withdrawal_stamp(input: &Map<String, Json>) -> Result<Json, Failure> {
+    let withdrawals = strings(input, "withdrawals")?
+        .iter()
+        .map(|w| {
+            w.parse::<i64>()
+                .map_err(|_| Failure::BadRequest("a withdrawal is no decimal text".into()))
+        })
+        .collect::<Result<Vec<_>, Failure>>()?;
+    let (version, state_stamp, highest) = shares::stamp_version(
+        input.get("occasion").and_then(Json::as_str) == Some("share_again"),
+        required_version(input, "state_stamp")?,
+        &withdrawals,
+        required_version(input, "now_ms")?,
+        required_version(input, "highest")?,
+        random_part(input.get("r"), "r")?,
+    );
+    Ok(accept(json!({
+        "version": text_of(version),
+        "state_stamp": state_stamp.to_string(),
+        "highest": highest.to_string(),
+    })))
+}
+
+/// The values and the schema of a body of `shown`.
+fn shown_body(body: &Map<String, Json>) -> Result<shown::Body, Failure> {
+    Ok(shown::Body {
+        values: object(body, "values")?
+            .iter()
+            .map(|(name, v)| Ok((name.clone(), bytes(Some(v))?)))
+            .collect::<Result<_, Failure>>()?,
+        schema: sized(body, "schema")?,
+    })
+}
+
+/// The schemas the device of `shown` holds: the appointment of version 1 and cat-a-log's
+/// extension, which it holds as its own (section 5.14).
+fn shown_schemas() -> Result<shown::Held, Failure> {
+    let appointment = crate::examples::Appointment::description()?;
+    let cat = Schema::parse(CAT_EXTENSION)?;
+    let mut held = shown::Held::default();
+    held.writers
+        .insert(appointment.fingerprint().0, appointment.schema().clone());
+    held.writers.insert(cat.fingerprint().0, cat.clone());
+    held.own
+        .insert("org.example.catalog.CatExtension".into(), cat);
+    Ok(held)
+}
+
+/// The schema of cat-a-log's extension of `spec/types.md`, section 9, at version 1.
+const CAT_EXTENSION: &str = r#"{"axt.version":1,"doc":"What cat-a-log adds to a pet that is a cat.","fields":[{"default":"","doc":"The TASSO registration; empty if none.","name":"tasso_id","type":"string"},{"default":"","doc":"The colour of the fur; empty if not known.","name":"fur","type":"string"}],"name":"CatExtension","namespace":"org.example.catalog","type":"record"}"#;
+
+/// `shown` (section 5.14): what a device shows of a received record.
+fn sync_shown(input: &Map<String, Json>) -> Result<Json, Failure> {
+    let sender = match input.get("sender") {
+        None | Some(Json::Null) => None,
+        Some(Json::Object(sender)) => Some(match string(sender, "state")? {
+            "there" => shown::SenderLayer::There(shown_body(sender)?),
+            "tombstone" => shown::SenderLayer::Tombstone {
+                version: required_version(sender, "version")?,
+                beside: match sender.get("beside") {
+                    Some(Json::Object(beside)) => Some(shown_body(beside)?),
+                    _ => None,
+                },
+            },
+            other => return Err(Failure::BadRequest(format!("no sender's state {other}"))),
+        }),
+        Some(_) => return Err(Failure::BadRequest("sender is no object".into())),
+    };
+    let layer = match sync_state(input.get("layer"))? {
+        None => None,
+        Some(state) => Some(shown::Layer {
+            state,
+            keep: keep_of(input.get("layer"))?,
+        }),
+    };
+    let (record, fields) = shown::shown(sender.as_ref(), layer.as_ref(), &shown_schemas()?);
+    let fields: Map<String, Json> = fields
+        .into_iter()
+        .map(|(name, f)| {
+            let from = if f.owner { "owner" } else { "sender" };
+            (
+                name,
+                json!({"value": hex(&f.value), "schema": hex(&f.schema), "from": from}),
+            )
+        })
+        .collect();
+    Ok(accept(json!({"record": record.code(), "fields": fields})))
 }
 
 #[cfg(test)]

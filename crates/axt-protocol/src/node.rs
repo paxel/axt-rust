@@ -2,6 +2,7 @@
 //! its AXT state in the app's store (`docs/adr/0001-the-public-api.md` and
 //! `0002-axt-0-2-0.md` of `axt_protocol` for Dart).
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -22,12 +23,16 @@ use crate::keys::{EncryptionSeed, SigningSeed};
 use crate::links::without_links;
 use crate::manifest::{check_manifest, fit};
 use crate::records::{
-    HeldRecord, HeldState, Outcome, RecordPolicy, checked_record_key, record_key,
+    HeldRecord, HeldState, Outcome, RecordPolicy, checked_record_key, element_key,
+    element_lists_of, record_key, same_value,
 };
 use crate::relation_index::{HeldRelation, RelationResolver, target_sender};
 use crate::schema::Schema;
 use crate::schemas::{axt_schema, axt_schema_text};
 use crate::signing::{short_fingerprint, signed_bytes_of_live_message};
+use crate::sync::{
+    self, Action, Refused, SchemaPrint, Stamping, State, kept_to_pass, stamp_of, unhex,
+};
 use crate::type_description::TypeDescription;
 use crate::value::{Value, hex};
 
@@ -575,6 +580,136 @@ impl<S: Store> AxtNode<S> {
         &mut self.store
     }
 
+    /// The app's user creates the record `id` of `type_description` with `value`: the
+    /// library stamps every field and takes the record's state stamp, its version toward
+    /// other apps (`spec/sync.md`, sections 3.5 and 5.1).
+    ///
+    /// # Errors
+    ///
+    /// `RECORD_ID_INVALID` for an id that is no UUID or of a record the library holds
+    /// already, `VALUE_INVALID` for a value that is no datum of its type,
+    /// `VERSION_INVALID` when no stamps are left for a change (section 2.3), and
+    /// [`Error::Store`] when the store fails, holds no AXT state the library can read, or
+    /// the system gives no random bytes; the transaction is then rolled back.
+    pub fn create(
+        &mut self,
+        id: &str,
+        type_description: &TypeDescription,
+        value: &Value,
+    ) -> Result<(), Error> {
+        let key = checked_record_key(id)?;
+        let device = self.public_key;
+        let now = now_ms((self.clock)());
+        self.store.transaction(|store| {
+            if load_own_state(store, &key)?.is_some() {
+                return Err(refused(&key, Refused::Held));
+            }
+            let values = field_values(type_description.schema(), value)?;
+            save_description(store, type_description)?;
+            let held = OwnState {
+                type_name: type_description.name().to_owned(),
+                description: type_description.fingerprint().0,
+                state: State::default(),
+                sibling_stamp: None,
+                to_pass: None,
+            };
+            stamp_change(
+                store,
+                &device,
+                now,
+                &key,
+                None,
+                held,
+                Action::Create(values),
+            )
+        })
+    }
+
+    /// The app's user changes the record `id` to `new_value`: the library stamps, with
+    /// one stamp, the fields whose value differs from the state it holds, then takes a new
+    /// state stamp (`spec/sync.md`, section 3.5). A value that changes no field changes
+    /// nothing. The writer is the app's own type of the record's type among
+    /// [`NodeConfig::readers`], or else the type the record was last written with.
+    ///
+    /// # Errors
+    ///
+    /// `RECORD_ID_INVALID` for an id that is no UUID, of no record the library holds, or
+    /// of a deleted record, `VALUE_INVALID` for a value that is no datum of its type,
+    /// `VERSION_INVALID` when no stamps are left for a change, and [`Error::Store`] as
+    /// for [`AxtNode::create`].
+    pub fn change(&mut self, id: &str, new_value: &Value) -> Result<(), Error> {
+        let key = checked_record_key(id)?;
+        let device = self.public_key;
+        let now = now_ms((self.clock)());
+        let readers = &self.readers;
+        self.store.transaction(|store| {
+            let held = held_state(store, &key)?;
+            if held.state.deleted() {
+                return Err(refused(&key, Refused::Deleted));
+            }
+            let writer = match readers.get(&held.type_name) {
+                Some(reader) => reader.clone(),
+                None => load_description(store, &held.description)?,
+            };
+            let values = field_values(writer.schema(), new_value)?;
+            let changed = changed_values(store, &writer, &held.state, values)?;
+            if changed.is_empty() {
+                return Ok(());
+            }
+            save_description(store, &writer)?;
+            let state = held.state.clone();
+            let held = OwnState {
+                description: writer.fingerprint().0,
+                ..held
+            };
+            stamp_change(
+                store,
+                &device,
+                now,
+                &key,
+                Some(&state),
+                held,
+                Action::Set(changed),
+            )
+        })
+    }
+
+    /// The app's user deletes the record `id`, which is there (`spec/sync.md`, section
+    /// 3.5); its field states stay, so that [`AxtNode::undelete`] brings it back whole.
+    ///
+    /// # Errors
+    ///
+    /// `RECORD_ID_INVALID` for an id that is no UUID, of no record the library holds, or
+    /// of a deleted record, `VERSION_INVALID` when no stamps are left for a change, and
+    /// [`Error::Store`] as for [`AxtNode::create`].
+    pub fn delete(&mut self, id: &str) -> Result<(), Error> {
+        self.remove(id, Action::Delete)
+    }
+
+    /// The app's user takes back the deletion of the record `id`, which is deleted
+    /// (`spec/sync.md`, section 3.5); no field changes.
+    ///
+    /// # Errors
+    ///
+    /// `RECORD_ID_INVALID` for an id that is no UUID, of no record the library holds, or
+    /// of a record that is there, `VERSION_INVALID` when no stamps are left for a change,
+    /// and [`Error::Store`] as for [`AxtNode::create`].
+    pub fn undelete(&mut self, id: &str) -> Result<(), Error> {
+        self.remove(id, Action::TakeBack)
+    }
+
+    /// [`AxtNode::delete`] or [`AxtNode::undelete`].
+    fn remove(&mut self, id: &str, action: Action) -> Result<(), Error> {
+        let key = checked_record_key(id)?;
+        let device = self.public_key;
+        let now = now_ms((self.clock)());
+        self.store.transaction(|store| {
+            let held = held_state(store, &key)?;
+            let state = held.state.clone();
+            stamp_change(store, &device, now, &key, Some(&state), held, action)
+        })
+    }
+
     /// The record that a relation of a record of `holder_sender` points at, with `target`
     /// the relation's `target` as the record's value holds it; `None` while it does not
     /// resolve (`spec/records.md`, section 10.2): for a target outside AXT, a key of no
@@ -966,6 +1101,250 @@ fn version_of<S: Store>(
     Ok(version)
 }
 
+/// What the library keeps of a record of the app's own set (`spec/sync.md`, section 3).
+#[derive(Debug, Clone)]
+struct OwnState {
+    /// The full name of the record's type.
+    type_name: String,
+    /// The fingerprint of the type it was last written with, whose description the
+    /// store keeps.
+    description: SchemaPrint,
+    /// Its state: field states, removal and state stamp.
+    state: State,
+    /// The highest state stamp of the record seen from a sibling.
+    sibling_stamp: Option<i64>,
+    /// The version to pass (section 5.3).
+    to_pass: Option<i64>,
+}
+
+/// The key of the state of the own record `id`.
+fn own_state_key(id: &str) -> String {
+    format!("state/{id}")
+}
+
+/// The state of the own record `id`, or `None`.
+fn load_own_state<S: Store>(store: &S, id: &str) -> Result<Option<OwnState>, Error> {
+    let key = own_state_key(id);
+    let Some(json) = read_json(store, &key)? else {
+        return Ok(None);
+    };
+    let read = || {
+        Some(OwnState {
+            type_name: json.get("type")?.as_str()?.to_owned(),
+            description: unhex(json.get("description")?.as_str()?)?.try_into().ok()?,
+            state: State::from_json(json.get("state")?)?,
+            sibling_stamp: json.get("sibling_stamp").and_then(stamp_of),
+            to_pass: json.get("to_pass").and_then(stamp_of),
+        })
+    };
+    read().map(Some).ok_or_else(|| unreadable(&key))
+}
+
+/// The state of the own record `id`, which the library must hold.
+fn held_state<S: Store>(store: &S, id: &str) -> Result<OwnState, Error> {
+    load_own_state(store, id)?.ok_or_else(|| refused(id, Refused::Unknown))
+}
+
+/// Keeps the state of the own record `id`.
+fn save_own_state<S: Store>(store: &mut S, id: &str, held: &OwnState) -> Result<(), Error> {
+    write_json(
+        store,
+        &own_state_key(id),
+        &json!({
+            "type": held.type_name,
+            "description": hex(&held.description),
+            "state": held.state.to_json(false),
+            "sibling_stamp": held.sibling_stamp,
+            "to_pass": held.to_pass,
+        }),
+    )
+}
+
+/// Keeps the description of a type that field states are written with, by its
+/// fingerprint (`spec/sync.md`, section 3.1).
+fn save_description<S: Store>(
+    store: &mut S,
+    type_description: &TypeDescription,
+) -> Result<(), Error> {
+    let key = format!("description/{}", hex(&type_description.fingerprint().0));
+    if store.read(&key).map_err(Error::store)?.is_none() {
+        write_json(store, &key, &type_description.to_json())?;
+    }
+    Ok(())
+}
+
+/// The description the store keeps for the fingerprint `print`.
+fn load_description<S: Store>(store: &S, print: &SchemaPrint) -> Result<TypeDescription, Error> {
+    let key = format!("description/{}", hex(print));
+    let json = read_json(store, &key)?.ok_or_else(|| unreadable(&key))?;
+    TypeDescription::from_json(&json).map_err(|_| unreadable(&key))
+}
+
+/// The error of a change that the record does not allow.
+fn refused(id: &str, why: Refused) -> Error {
+    let message = match why {
+        Refused::Held => "the library holds the record already",
+        Refused::Unknown => "the library holds no record",
+        Refused::Deleted => "the record is deleted",
+        Refused::There => "the record is not deleted",
+    };
+    Error::axt(ErrorCode::RecordIdInvalid, format!("{id}: {message}"))
+}
+
+/// The schema of an order part: the key texts of a list's elements (`spec/sync.md`,
+/// section 25.2).
+fn order_schema() -> Result<Schema, Error> {
+    Schema::parse(r#"{"type":"array","items":"string"}"#)
+}
+
+/// The bytes of each field of `value`, a record of `schema`, in the Avro binary encoding
+/// of its type; a list merged per element as its order part and one element part for
+/// each element (`spec/sync.md`, sections 3.1 and 25.2).
+fn field_values(schema: &Schema, value: &Value) -> Result<BTreeMap<String, Vec<u8>>, Error> {
+    let invalid = |e: String| Error::axt(ErrorCode::ValueInvalid, e);
+    schema.encode_datum(value).map_err(invalid)?;
+    let Value::Record(fields) = value else {
+        return Err(invalid("the value is no record".into()));
+    };
+    let lists = element_lists_of(schema);
+    let mut out = BTreeMap::new();
+    for (name, field) in fields {
+        let field_schema = schema
+            .field_schema(name)
+            .ok_or_else(|| invalid(format!("{name} is no field of the type")))?;
+        let (Some(key), Value::Array(elements)) = (lists.get(name), field) else {
+            out.insert(
+                name.clone(),
+                field_schema.encode_datum(field).map_err(invalid)?,
+            );
+            continue;
+        };
+        let items = field_schema
+            .items_schema()
+            .ok_or_else(|| invalid(format!("{name} is no list")))?;
+        let mut order = Vec::with_capacity(elements.len());
+        for element in elements {
+            let text = element_key(*key, element);
+            let mut part = vec![2];
+            part.extend(items.encode_datum(element).map_err(invalid)?);
+            out.insert(format!("{name}/{text}"), part);
+            order.push(Value::String(text));
+        }
+        let order = order_schema()?
+            .encode_datum(&Value::Array(order))
+            .map_err(invalid)?;
+        out.insert(name.clone(), order);
+    }
+    Ok(out)
+}
+
+/// The value of the field state `name` with the bytes `bytes`, written with `schema`;
+/// `None` where it does not decode.
+fn part_value(schema: &Schema, name: &str, bytes: &[u8]) -> Option<Value> {
+    match name.split_once('/') {
+        Some((list, _)) => {
+            let items = schema.field_schema(list)?.items_schema()?;
+            match bytes.split_first()? {
+                (0, []) => Some(Value::Null),
+                (2, element) => items.decode_datum(element).ok(),
+                _ => None,
+            }
+        }
+        None if element_lists_of(schema).contains_key(name) => {
+            order_schema().ok()?.decode_datum(bytes).ok()
+        }
+        None => schema.field_schema(name)?.decode_datum(bytes).ok(),
+    }
+}
+
+/// Of `values`, the fields and parts of the writer `writer`, those whose value differs
+/// from the field state that `state` holds, with the removal mark of each element that
+/// `state` holds and a list of `values` lacks (`spec/sync.md`, sections 3.5 and 25.3).
+fn changed_values<S: Store>(
+    store: &S,
+    writer: &TypeDescription,
+    state: &State,
+    values: BTreeMap<String, Vec<u8>>,
+) -> Result<BTreeMap<String, Vec<u8>>, Error> {
+    let mut schemas: HashMap<SchemaPrint, Schema> = HashMap::new();
+    schemas.insert(writer.fingerprint().0, writer.schema().clone());
+    let lists = element_lists_of(writer.schema());
+    let mut out = BTreeMap::new();
+    for (name, old) in &state.fields {
+        let removed = matches!(name.split_once('/'), Some((list, key))
+            if lists.contains_key(list) && !key.contains('/'))
+            && !values.contains_key(name)
+            && old.value.as_deref().and_then(<[u8]>::first) == Some(&2);
+        if removed {
+            out.insert(name.clone(), vec![0]);
+        }
+    }
+    for (name, bytes) in values {
+        if let Some(old) = state.fields.get(&name)
+            && let Some(old_value) = &old.value
+        {
+            let schema = match schemas.entry(old.schema) {
+                Entry::Occupied(known) => known.into_mut(),
+                Entry::Vacant(slot) => {
+                    slot.insert(load_description(store, &old.schema)?.schema().clone())
+                }
+            };
+            let before = part_value(schema, &name, old_value);
+            let after = part_value(writer.schema(), &name, &bytes);
+            if let (Some(before), Some(after)) = (before, after)
+                && same_value(&before, &after)
+            {
+                continue;
+            }
+        }
+        out.insert(name, bytes);
+    }
+    Ok(out)
+}
+
+/// Stamps one change of the app's user to the own record `id`, whose state is `state`,
+/// with the clock `now`, and keeps the state the change gives `held`.
+fn stamp_change<S: Store>(
+    store: &mut S,
+    device: &Key,
+    now: i64,
+    id: &str,
+    state: Option<&State>,
+    mut held: OwnState,
+    action: Action,
+) -> Result<(), Error> {
+    let highest = match read_json(store, "stamp")? {
+        None => 0,
+        Some(json) => json.as_i64().ok_or_else(|| unreadable("stamp"))?,
+    };
+    let [a, b, c, d] = random::<4>()?;
+    let stamping = Stamping {
+        now_ms: now,
+        now_ms_state: now,
+        highest,
+        r: [u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d])],
+    };
+    let changed = sync::change(
+        state,
+        device,
+        action,
+        held.description,
+        stamping,
+        held.to_pass,
+    )
+    .map_err(|why| refused(id, why))?;
+    let Some(next) = changed.state.filter(|_| changed.made) else {
+        return Err(Error::axt(
+            ErrorCode::VersionInvalid,
+            "no stamps are left for a change",
+        ));
+    };
+    held.state = next;
+    held.to_pass = changed.to_pass;
+    save_own_state(store, id, &held)?;
+    write_json(store, "stamp", &json!(changed.highest))
+}
+
 /// The app's own key, to sign with.
 struct Signer<'a> {
     seed: &'a SigningSeed,
@@ -1089,16 +1468,32 @@ fn write_file<S: Store>(
             None => (None, None),
         };
         index(store, &own_name, &id, value, schema)?;
-        let mut version = version_of(store, now, &id, &digest)?;
+        // A record whose changes the library stamped has its state stamp as its version
+        // (sync.md, section 5.1); any other the version of its content.
+        let mut held = load_own_state(store, &id)?;
+        let mut version = match &held {
+            Some(held) => held.state.state_stamp.ok_or_else(|| {
+                Error::axt(ErrorCode::VersionInvalid, "the record has no state stamp")
+            })?,
+            None => version_of(store, now, &id, &digest)?,
+        };
         if let Some(to) = &to {
             let withdrawal = read_json(store, &format!("withdrawal/{to}/{id}"))?;
             if withdrawal
                 .and_then(|w| w.as_i64())
                 .is_some_and(|w| w >= version)
             {
-                // Shared again: a version above the withdrawal (shares.md, section 6.2).
+                // Shared again: a version above the withdrawal (shares.md, section 6.2),
+                // a new state stamp of a stamped record (sync.md, section 3.3).
                 version = stamp(store, now)?;
-                save_own(store, &id, version, &digest)?;
+                match &mut held {
+                    Some(held) => {
+                        held.state.state_stamp = Some(version);
+                        held.to_pass = kept_to_pass(held.to_pass, Some(version));
+                        save_own_state(store, &id, held)?;
+                    }
+                    None => save_own(store, &id, version, &digest)?,
+                }
             }
         }
         datums.push(signer.datum(
@@ -2543,5 +2938,216 @@ pub(crate) mod tests {
             held.borrow()[&id],
             Some(note_value("n", vec![theirs, added, mine]))
         );
+    }
+
+    fn own_state(node: &AxtNode<MemoryStore>, id: &str) -> OwnState {
+        load_own_state(node.store(), &id.to_lowercase())
+            .unwrap()
+            .unwrap()
+    }
+
+    fn stamp_of_field(held: &OwnState, name: &str) -> i64 {
+        held.state.fields[name].stamp
+    }
+
+    fn code(result: Result<(), Error>) -> Option<ErrorCode> {
+        result.err().and_then(|e| e.code())
+    }
+
+    #[test]
+    fn create_stamps_every_field_then_the_state_stamp() {
+        let memo = memo();
+        let mut node = open("node a", manifest("S", &[]), vec![]);
+        let id = new_record_id().unwrap();
+        node.create(&id, &memo, &memo_value("hello", "n")).unwrap();
+        let held = own_state(&node, &id);
+        assert_eq!(held.type_name, "org.example.Memo");
+        let text = &held.state.fields["text"];
+        assert_eq!(text.device, node.public_key());
+        assert_eq!(text.schema, memo.fingerprint().0);
+        assert_eq!(text.stamp, stamp_of_field(&held, "note"));
+        let state_stamp = held.state.state_stamp.unwrap();
+        assert!(state_stamp > text.stamp);
+        assert!(held.state.removal.is_none());
+        assert_eq!(
+            read_json(node.store(), "stamp").unwrap(),
+            Some(json!(state_stamp))
+        );
+        assert_eq!(
+            code(node.create(&id, &memo, &memo_value("again", ""))),
+            Some(ErrorCode::RecordIdInvalid)
+        );
+        assert_eq!(
+            code(node.create("no uuid", &memo, &memo_value("", ""))),
+            Some(ErrorCode::RecordIdInvalid)
+        );
+        assert_eq!(
+            code(node.create(&new_record_id().unwrap(), &memo, &s("no record"))),
+            Some(ErrorCode::ValueInvalid)
+        );
+    }
+
+    #[test]
+    fn change_stamps_only_the_fields_that_differ() {
+        let memo = memo();
+        let mut node = open("node a", manifest("S", &[]), vec![]);
+        let id = new_record_id().unwrap();
+        node.create(&id, &memo, &memo_value("hello", "n")).unwrap();
+        let before = own_state(&node, &id);
+        node.change(&id, &memo_value("hello", "changed")).unwrap();
+        let after = own_state(&node, &id);
+        assert_eq!(after.state.fields["text"], before.state.fields["text"]);
+        let note = stamp_of_field(&after, "note");
+        assert!(note > before.state.state_stamp.unwrap());
+        assert!(after.state.state_stamp.unwrap() > note);
+        // A value that changes no field takes no stamp.
+        node.change(&id, &memo_value("hello", "changed")).unwrap();
+        assert_eq!(own_state(&node, &id).state, after.state);
+        assert_eq!(
+            code(node.change(&new_record_id().unwrap(), &memo_value("", ""))),
+            Some(ErrorCode::RecordIdInvalid)
+        );
+    }
+
+    #[test]
+    fn delete_and_undelete_set_the_removal_and_keep_the_fields() {
+        let memo = memo();
+        let mut node = open("node a", manifest("S", &[]), vec![]);
+        let id = new_record_id().unwrap();
+        node.create(&id, &memo, &memo_value("hello", "n")).unwrap();
+        assert_eq!(code(node.undelete(&id)), Some(ErrorCode::RecordIdInvalid));
+        node.delete(&id).unwrap();
+        let deleted = own_state(&node, &id);
+        assert!(deleted.state.deleted());
+        assert_eq!(code(node.delete(&id)), Some(ErrorCode::RecordIdInvalid));
+        assert_eq!(
+            code(node.change(&id, &memo_value("x", "y"))),
+            Some(ErrorCode::RecordIdInvalid)
+        );
+        node.undelete(&id).unwrap();
+        let back = own_state(&node, &id);
+        assert!(!back.state.deleted());
+        assert_eq!(back.state.fields, deleted.state.fields);
+        let removal = back.state.removal.unwrap();
+        assert!(!removal.stands);
+        assert!(removal.stamp > deleted.state.state_stamp.unwrap());
+        assert!(back.state.state_stamp.unwrap() > removal.stamp);
+        assert_eq!(
+            code(node.delete("no uuid")),
+            Some(ErrorCode::RecordIdInvalid)
+        );
+    }
+
+    #[test]
+    fn a_list_of_relations_is_held_as_parts() {
+        let note = note();
+        let mut node = open("node a", manifest("S", &[]), vec![]);
+        let id = new_record_id().unwrap();
+        let mimi = "1A3C5E7F-9B0D-4C2E-8F4A-6C8E0A2C4E13";
+        let vet = "0b6d2c4e-6f8a-4b1c-9d3e-5f7a9b1c3d5e";
+        let to = |r: &str| relation(r, target(&new_record_id().unwrap(), None));
+        let (to_mimi, to_vet) = (to(mimi), to(vet));
+        node.create(&id, &note, &note_value("n", vec![to_mimi.clone()]))
+            .unwrap();
+        let created = own_state(&node, &id);
+        let names: Vec<&str> = created.state.fields.keys().map(String::as_str).collect();
+        let mimi_part = format!("links/{}", mimi.to_lowercase());
+        assert_eq!(names, ["links", mimi_part.as_str(), "text"]);
+        assert_eq!(
+            created.state.fields[&mimi_part]
+                .value
+                .as_deref()
+                .map(|v| v[0]),
+            Some(2)
+        );
+        // Removing Mimi and adding the vet stamps the removal mark, the vet's element
+        // and the order, and leaves the text.
+        node.change(&id, &note_value("n", vec![to_vet])).unwrap();
+        let changed = own_state(&node, &id);
+        let vet_part = format!("links/{vet}");
+        assert_eq!(changed.state.fields[&mimi_part].value, Some(vec![0]));
+        let stamp = stamp_of_field(&changed, &vet_part);
+        assert!(stamp > created.state.state_stamp.unwrap());
+        assert_eq!(stamp_of_field(&changed, &mimi_part), stamp);
+        assert_eq!(stamp_of_field(&changed, "links"), stamp);
+        assert_eq!(changed.state.fields["text"], created.state.fields["text"]);
+    }
+
+    #[test]
+    fn a_stamped_record_is_sent_under_its_state_stamp() {
+        let memo = memo();
+        let mut node = open("node a", manifest("S", &[]), vec![]);
+        let id = new_record_id().unwrap();
+        let sent = |node: &mut AxtNode<MemoryStore>, record: OutgoingRecord<'_>| {
+            let file = node.write_file(&[record], None, false).unwrap();
+            check_file(&file).unwrap().records[0].record().1
+        };
+        node.create(&id, &memo, &memo_value("one", "")).unwrap();
+        let first = own_state(&node, &id).state.state_stamp.unwrap();
+        assert_eq!(
+            sent(
+                &mut node,
+                OutgoingRecord::new(&id, &memo, memo_value("one", ""))
+            ),
+            first
+        );
+        node.change(&id, &memo_value("two", "")).unwrap();
+        let second = own_state(&node, &id).state.state_stamp.unwrap();
+        assert!(second > first);
+        assert_eq!(
+            sent(
+                &mut node,
+                OutgoingRecord::new(&id, &memo, memo_value("two", ""))
+            ),
+            second
+        );
+        node.delete(&id).unwrap();
+        let third = own_state(&node, &id).state.state_stamp.unwrap();
+        assert_eq!(sent(&mut node, OutgoingRecord::deleted(&id)), third);
+    }
+
+    #[test]
+    fn sharing_a_stamped_record_again_gives_it_a_new_state_stamp() {
+        let memo = memo();
+        let b = TestKey::named("node b").public;
+        let mut node = open("node a", manifest("S", &[]), vec![]);
+        let id = new_record_id().unwrap();
+        node.create(&id, &memo, &memo_value("x", "")).unwrap();
+        let record = OutgoingRecord::new(&id, &memo, memo_value("x", ""));
+        let mut versions = |records: &[OutgoingRecord<'_>]| {
+            let file = node.write_file(records, Some(&b), false).unwrap();
+            check_file(&file)
+                .unwrap()
+                .records
+                .iter()
+                .map(|m| m.record().1)
+                .collect::<Vec<_>>()
+        };
+        let shared = versions(std::slice::from_ref(&record));
+        let withdrawn = versions(&[]);
+        let again = versions(&[record]);
+        assert!(withdrawn[0] > shared[0]);
+        assert!(again[0] > withdrawn[0]);
+        assert_eq!(own_state(&node, &id).state.state_stamp, Some(again[0]));
+    }
+
+    #[test]
+    fn a_change_is_not_made_without_two_stamps() {
+        let memo = memo();
+        let mut config = NodeConfig::new(manifest("S", &[]));
+        // A clock so far ahead that no stamp is left (sync.md, section 2.3).
+        config.clock = Box::new(|| UNIX_EPOCH + std::time::Duration::from_millis(1 << 47));
+        let mut node = AxtNode::open(
+            MemoryStore::default(),
+            TestKey::named("node a").seed,
+            EncryptionSeed::new([3; 32]),
+            config,
+        );
+        let id = new_record_id().unwrap();
+        assert_eq!(
+            code(node.create(&id, &memo, &memo_value("one", ""))),
+            Some(ErrorCode::VersionInvalid)
+        );
+        assert!(load_own_state(node.store(), &id).unwrap().is_none());
     }
 }

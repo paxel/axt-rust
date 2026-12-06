@@ -42,7 +42,10 @@ pub mod schemas;
 mod sealing;
 #[cfg(feature = "conformance")]
 mod shares;
+#[cfg(feature = "conformance")]
+mod shown;
 mod signing;
+mod sync;
 mod time_values;
 pub mod type_description;
 pub mod value;
