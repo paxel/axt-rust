@@ -1724,6 +1724,34 @@ impl Device {
         self.app_acks.clear();
     }
 
+    /// What the device owes other apps, taken out: for each entry the key of the app it
+    /// goes to, the record's id, the version and the outcome. Outside the device's own
+    /// answers, which [`Device::drop_app_acks`] drops, these are the further `ACK`s of
+    /// section 22.3 (axtrs-34).
+    pub(crate) fn take_app_acks(&mut self) -> Vec<(Key, String, i64, String)> {
+        std::mem::take(&mut self.app_acks)
+            .into_iter()
+            .flat_map(|(to, entries)| {
+                entries
+                    .into_iter()
+                    .map(move |e| (to, e.id, e.version, e.outcome))
+            })
+            .collect()
+    }
+
+    /// The node did not report `KEPT` for the record message `m` of another app, as for
+    /// one from a file: no further `ACK` is owed for it (section 22.3; axtrs-34).
+    pub(crate) fn not_kept(&mut self, m: &[u8]) {
+        let Ok(envelope) = envelope::decode_message(m) else {
+            return;
+        };
+        let serial = self.sender_of(&envelope.sender);
+        let key = envelope.record.and_then(|r| uuid_key(&r.id));
+        if let (Some(serial), Some(key)) = (serial, key) {
+            self.later.remove(&(serial, key));
+        }
+    }
+
     /// The fields of the received record `id` of the sender that has the key `signer`
     /// that hold an owner's value (section 21.1); `None` for a record the device does not
     /// hold.

@@ -389,6 +389,12 @@ impl LiveApp {
         self.owed_acks.pop();
     }
 
+    /// It owes the acknowledgements `entries` as well, such as the further ones of
+    /// outcomes decided later (section 7.3).
+    pub(crate) fn owe(&mut self, entries: Vec<AckEntry>) {
+        self.owed_acks.extend(entries);
+    }
+
     /// Whether it owes acknowledgements.
     pub(crate) fn owes_acks(&self) -> bool {
         !self.owed_acks.is_empty()

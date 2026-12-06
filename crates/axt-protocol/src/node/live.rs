@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use super::others::{TAKEN, take_in_device};
+use super::others::{TAKEN, take_in_device, take_later};
 use super::{
     AxtNode, OutgoingRecord, RecordChange, RecordChangeKind, Signer, Store, axt_body, index,
     keep_received, load_held, load_own_set, load_receiver, now_ms, receive_chain_with_own_set,
@@ -83,7 +83,7 @@ impl<S: Store> AxtNode<S> {
             if !first.is_empty() && receiver.current_sender_of(&key).is_some() {
                 let messages: Vec<(Vec<u8>, Option<String>)> =
                     first.iter().map(|m| (m.clone(), None)).collect();
-                stepped = take_in_device(store, &context, &messages, false)?;
+                stepped = take_in_device(store, &context, &messages, (false, false))?;
             }
             Ok(())
         })?;
@@ -159,6 +159,7 @@ impl<S: Store> AxtNode<S> {
             // A MANIFEST of a current key of a known sender, or a message of the chain
             // of any key of one, goes to the device of the set as well (`spec/sync.md`,
             // section 17.2).
+            let mut later = Vec::new();
             let received = self.store.transaction(|store| {
                 let received = live.receive(message)?;
                 let receiver = load_receiver(store)?;
@@ -167,11 +168,22 @@ impl<S: Store> AxtNode<S> {
                 } else {
                     receiver.sender_of_key(&envelope.sender)
                 };
-                if known.is_some() {
-                    stepped = take_in_device(store, &context, &[(message.to_vec(), None)], false)?;
+                if let Some(known) = known {
+                    stepped = take_in_device(
+                        store,
+                        &context,
+                        &[(message.to_vec(), None)],
+                        (false, false),
+                    )?;
+                    // The further ACKs owed to that sender follow its MANIFEST
+                    // (`spec/sync.md`, section 22.3; axtrs-34).
+                    if envelope.kind == Kind::Manifest {
+                        later = take_later(store, &known.name)?;
+                    }
                 }
                 Ok(received)
             })?;
+            live.owe(later);
             if let Some(stepped) = stepped {
                 self.stepped(stepped);
             }
@@ -205,7 +217,12 @@ impl<S: Store> AxtNode<S> {
                 .ok()
                 .and_then(|e| live.writer_text(&e.body));
             if receiver.current_sender_of(&sender_key).is_some() {
-                stepped = take_in_device(store, &context, &[(message.to_vec(), text)], false)?;
+                stepped = take_in_device(
+                    store,
+                    &context,
+                    &[(message.to_vec(), text)],
+                    (false, outcome == Outcome::Kept),
+                )?;
             }
             let Some((held, value)) = live.held_of(&key) else {
                 return Ok(received);

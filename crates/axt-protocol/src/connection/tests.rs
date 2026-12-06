@@ -1072,12 +1072,22 @@ fn connect_app_offering(
     a_got: &Got,
     offered: &TypeDescription,
 ) -> (Connection<MemoryStore>, Connection<MemoryStore>) {
+    connect_app_with(a, c, callbacks(a_got), offered)
+}
+
+/// As [`connect_app_offering`], with the callbacks `a_callbacks` of a's app.
+fn connect_app_with(
+    a: &Node,
+    c: &Node,
+    a_callbacks: Callbacks<MemoryStore>,
+    offered: &TypeDescription,
+) -> (Connection<MemoryStore>, Connection<MemoryStore>) {
     let listener = AxtNode::listen_with(a, "127.0.0.1:0", false, FAST).unwrap();
     let address = listener.local_addr().unwrap();
     let a_key = TestKey::named("node a").public;
     let to_a =
         AxtNode::connect_with(c, &code(a_key, address), callbacks(&Got::default()), FAST).unwrap();
-    let from_c = listener.accept(callbacks(a_got)).unwrap();
+    let from_c = listener.accept(a_callbacks).unwrap();
     wait_for(&from_c, |e| {
         matches!(e, ConnectionEvent::KeyUnknown { .. }).then_some(())
     });
@@ -1364,6 +1374,133 @@ fn the_owners_change_of_one_element_and_the_senders_change_of_another_both_reach
     closed(&c_to_a);
     to_a.close();
     closed(&to_a);
+}
+
+/// Callbacks of an app that holds what it gets in `held`, and gives it as its current
+/// value; the changes go to `got`.
+fn holding(got: &Got, held: &Arc<Mutex<Option<Value>>>) -> Callbacks<MemoryStore> {
+    let (got, on_record, current) = (Arc::clone(got), Arc::clone(held), Arc::clone(held));
+    Callbacks {
+        on_record: Box::new(move |_, change: RecordChange| {
+            on_record.lock().unwrap().clone_from(&change.value);
+            got.lock().unwrap().push(change);
+            Ok(())
+        }),
+        current_value: Box::new(move |_, _, _| Ok(current.lock().unwrap().clone())),
+    }
+}
+
+/// The further ACKs that `node` keeps for the next live connection with another app.
+fn owed_later(node: &Node) -> Vec<String> {
+    node.lock().unwrap().store().list("later/").unwrap()
+}
+
+/// C deletes a record whose owner changed it on A: A answers KEPT. The owner gives up the
+/// keep, on A or, with `on_b`, on B, whose change reaches A; with `later_message`, C sends
+/// a later message of the record before. C's next live connection with A gets the further
+/// ACK with APPLIED after its MANIFEST, or with a later message none (axtrs-34).
+fn the_further_ack_after_kept(on_b: bool, later_message: bool) {
+    let (a, b) = set_of_two();
+    let c = other_app();
+    let (a_got, b_got) = (Got::default(), Got::default());
+    let (to_a, _from_b) = connect_set(&a, &b, &a_got, &b_got);
+    let held = Arc::new(Mutex::new(None::<Value>));
+    let memo = memo();
+    let (c_to_a, _a_from_c) = connect_app_with(&a, &c, holding(&a_got, &held), &memo);
+    let c_name = crate::value::hex(&TestKey::named("node c").public);
+    let (sent, mine) = (memo_value("milk", "two"), memo_value("milk", "ten"));
+    let shown = || next_change(&b_got).value;
+
+    c.lock().unwrap().create(ID, &memo, &sent).unwrap();
+    c_to_a
+        .send(&[OutgoingRecord::new(ID, &memo, sent.clone())])
+        .unwrap();
+    assert_eq!(acknowledged(&c_to_a).2, Outcome::Applied);
+    assert_eq!(shown(), Some(sent.clone()));
+    // The owner changes the record on A, and A's app shows the change.
+    a.lock()
+        .unwrap()
+        .change_received(&c_name, ID, &mine)
+        .unwrap();
+    *held.lock().unwrap() = Some(mine.clone());
+    assert_eq!(shown(), Some(mine.clone()));
+
+    // C deletes it: A keeps it against the deletion and answers KEPT.
+    c.lock().unwrap().delete(ID).unwrap();
+    c_to_a.send(&[OutgoingRecord::deleted(ID)]).unwrap();
+    let (id, version, outcome) = acknowledged(&c_to_a);
+    assert_eq!((id.as_str(), outcome), (ID, Outcome::Kept));
+    assert_eq!(shown(), None);
+    assert_eq!(shown(), Some(mine.clone()));
+    if later_message {
+        // A later message of C arrives before the owner decides.
+        c.lock().unwrap().undelete(ID).unwrap();
+        c_to_a
+            .send(&[OutgoingRecord::new(ID, &memo, sent.clone())])
+            .unwrap();
+        assert!(acknowledged(&c_to_a).1 > version);
+    }
+
+    // The owner gives up the keep; A keeps the further ACK for C's next connection.
+    if on_b {
+        b.lock().unwrap().give_up_received(&c_name, ID).unwrap();
+        for _ in 0..1000 {
+            if !owed_later(&a).is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    } else {
+        a.lock().unwrap().give_up_received(&c_name, ID).unwrap();
+    }
+    assert_eq!(owed_later(&a).len(), usize::from(!later_message));
+    c_to_a.close();
+    closed(&c_to_a);
+
+    // C's next live connection with A.
+    let listener = AxtNode::listen_with(&a, "127.0.0.1:0", false, FAST).unwrap();
+    let address = listener.local_addr().unwrap();
+    let a_key = TestKey::named("node a").public;
+    let c_to_a =
+        AxtNode::connect_with(&c, &code(a_key, address), callbacks(&Got::default()), FAST).unwrap();
+    let _a_from_c = listener.accept(holding(&a_got, &held)).unwrap();
+    wait_for(&c_to_a, |e| {
+        matches!(e, ConnectionEvent::Ready).then_some(())
+    });
+    if later_message {
+        while let Some(event) = c_to_a.next_event_within(Duration::from_millis(500)) {
+            assert!(
+                !matches!(event, ConnectionEvent::Acknowledged { .. }),
+                "{event:?}"
+            );
+        }
+    } else {
+        assert_eq!(
+            acknowledged(&c_to_a),
+            (ID.to_owned(), version, Outcome::Applied)
+        );
+    }
+    assert!(owed_later(&a).is_empty());
+
+    c_to_a.close();
+    closed(&c_to_a);
+    to_a.close();
+    closed(&to_a);
+}
+
+#[test]
+fn the_further_ack_after_kept_goes_in_the_next_connection_when_the_owner_gives_up_the_keep() {
+    the_further_ack_after_kept(false, false);
+}
+
+#[test]
+fn the_further_ack_after_kept_goes_in_the_next_connection_when_a_sibling_gives_up_the_keep() {
+    the_further_ack_after_kept(true, false);
+}
+
+#[test]
+fn no_further_ack_after_kept_when_a_later_message_of_the_sender_came_in_between() {
+    the_further_ack_after_kept(false, true);
 }
 
 #[test]

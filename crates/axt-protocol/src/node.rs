@@ -611,7 +611,7 @@ impl<S: Store> AxtNode<S> {
                         messages.push((encode_message(&message.envelope)?, text));
                     }
                 }
-                stepped = take_in_device(store, &context, &messages, true)?;
+                stepped = take_in_device(store, &context, &messages, (true, false))?;
             }
             Ok(FileResult {
                 accepted: true,

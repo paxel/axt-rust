@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::Sender;
 
-use super::others::{change_of_layer, layer_before, layer_changed, take_forwarded};
+use super::others::{change_of_layer, layer_before, layer_changed, owe_later, take_forwarded};
 use super::{
     AxtNode, RecordChange, RecordChangeKind, Signer, Store, axt_body, load_own_set, now_ms,
     own_chain, revised_manifest, written_with,
@@ -255,8 +255,9 @@ pub(crate) fn in_device<S: Store, T>(
     let mut sent = device.pass_days_to(day_of(context.now))?;
     let (value, more) = step(store, &mut device, &context.readers)?;
     sent.extend(more);
-    // The node acknowledges the messages of other apps itself.
-    device.drop_app_acks();
+    // The node acknowledges the messages of other apps itself; the further ACKs owed
+    // to them wait in the store for the next live connection (axtrs-34).
+    owe_later(store, &mut device)?;
     device.save(store, &snapshot)?;
     let passed = device.take_passed();
     Ok((
@@ -482,6 +483,9 @@ impl<S: Store> AxtNode<S> {
                 rejected = matches!(e, Error::Axt { .. });
                 return Err(e);
             }
+            // The further ACKs owed to other apps wait for a live connection with
+            // them (axtrs-34).
+            owe_later(store, device)?;
             sent.extend(device.flush_acks()?);
             Ok(((), sent))
         });

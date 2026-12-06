@@ -6,15 +6,18 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use serde_json::{Value as Json, json};
+
 use super::set::{DeviceContext, Stepped, in_device};
 use super::{
-    AxtNode, RecordChange, RecordChangeKind, Store, index, load_held, load_own_set, load_receiver,
-    save_held, save_senders,
+    AxtNode, RecordChange, RecordChangeKind, Store, index, list_json, load_held, load_own_set,
+    load_receiver, save_held, save_senders, write_json,
 };
 use crate::connection::Callbacks;
 use crate::device_sets::{Key, KeyState, KnownSender};
 use crate::envelope::{self, Kind};
 use crate::error::{Error, ErrorCode};
+use crate::live_session::AckEntry;
 use crate::record_decoder::decode_record;
 use crate::records::{
     HeldState, Outcome, RecordKind, RecordMessage, RecordPolicy, apply_record_message,
@@ -40,13 +43,15 @@ pub(crate) const TAKEN: [Kind; 6] = [
 /// connection or, with `file`, from a file, each with the writer schema of a `DATA`; the
 /// signer of each becomes a known sender of the device first if it is not one yet. The
 /// node's own path has decided the outcome toward the other app, so what the device
-/// would answer is dropped; it keeps the message and forwards it to its siblings. Nothing
-/// happens once the app's key is removed from its set.
+/// would answer is dropped; it keeps the message and forwards it to its siblings. Only
+/// when the node reported `KEPT` for a record message, `kept`, can a further `ACK` be
+/// owed for it later (`spec/sync.md`, section 22.3). Nothing happens once the app's key
+/// is removed from its set.
 pub(crate) fn take_in_device<S: Store>(
     store: &mut S,
     context: &DeviceContext,
     messages: &[(Vec<u8>, Option<String>)],
-    file: bool,
+    (file, kept): (bool, bool),
 ) -> Result<Option<Stepped>, Error> {
     if load_own_set(store, &context.public_key())?
         .removed
@@ -66,10 +71,76 @@ pub(crate) fn take_in_device<S: Store>(
                 Err(Fault::Reject(_)) => {}
                 Err(Fault::Fail(e)) => return Err(e),
             }
+            if !kept {
+                device.not_kept(m);
+            }
         }
+        device.drop_app_acks();
         Ok(((), sent))
     })?;
     Ok(Some(stepped))
+}
+
+/// The store key of the further `ACK` owed to the sender `sender` for its record `key`.
+fn later_key(sender: &str, key: &str) -> String {
+    format!("later/{sender}/{key}")
+}
+
+/// Keeps the further `ACK`s that the device owes other apps (`spec/sync.md`, section
+/// 22.3) in the store, per sender at `later/<sender>/<record key>`, for the next live
+/// connection with that sender (axtrs-34).
+pub(crate) fn owe_later<S: Store>(store: &mut S, device: &mut Device) -> Result<(), Error> {
+    let owed = device.take_app_acks();
+    if owed.is_empty() {
+        return Ok(());
+    }
+    let receiver = load_receiver(store)?;
+    for (to, id, version, outcome) in owed {
+        let (Some(sender), Some(key)) = (receiver.sender_of_key(&to), record_key(&id)) else {
+            continue;
+        };
+        write_json(
+            store,
+            &later_key(&sender.name, &key),
+            &json!({"id": id, "version": version, "outcome": outcome}),
+        )?;
+    }
+    Ok(())
+}
+
+/// The further `ACK`s owed to the sender `sender`, taken out of the store: those of the
+/// records whose held version is still the version of the message the device reported
+/// `KEPT` for; the others are dropped (`spec/sync.md`, section 22.3; axtrs-34).
+pub(crate) fn take_later<S: Store>(store: &mut S, sender: &str) -> Result<Vec<AckEntry>, Error> {
+    let mut out = Vec::new();
+    for (stored, json) in list_json(store, &format!("later/{sender}/"))? {
+        store.delete(&stored).map_err(Error::store)?;
+        let (Some(id), Some(version), Some(outcome)) = (
+            json.get("id").and_then(Json::as_str),
+            json.get("version").and_then(Json::as_i64),
+            json.get("outcome").and_then(Json::as_str),
+        ) else {
+            continue;
+        };
+        let Some(key) = record_key(id) else {
+            continue;
+        };
+        if load_held(store, sender, &key)?.is_none_or(|held| held.version != version) {
+            continue;
+        }
+        out.push(AckEntry {
+            id: id.to_owned(),
+            version,
+            outcome: if outcome == "WITHDRAWN" {
+                Outcome::Withdrawn
+            } else {
+                Outcome::Applied
+            },
+            receiver_version: version,
+            kept_fields: Vec::new(),
+        });
+    }
+    Ok(out)
 }
 
 /// The name of the known sender of the node that has the key `key`, current or removed;
