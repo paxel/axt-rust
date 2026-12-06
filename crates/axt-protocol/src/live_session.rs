@@ -1170,6 +1170,25 @@ impl LiveApp {
         self.send_value(schema, Kind::Offer, &body)
     }
 
+    /// The descriptions of `extensions`, extension types of the records it is about to
+    /// send, that it offers the other app (`spec/fields.md`, section 12.2): those whose
+    /// type fits the other app's manifest (`spec/protocol.md`, section 4.2) and that it
+    /// has not offered in the connection, since a later offer of a type would end the
+    /// earlier one (section 4.3).
+    pub(crate) fn extensions_to_offer(
+        &self,
+        extensions: Vec<TypeDescription>,
+    ) -> Vec<TypeDescription> {
+        let Some(manifest) = &self.peer_manifest else {
+            return Vec::new();
+        };
+        extensions
+            .into_iter()
+            .filter(|d| !self.own_offers.contains_key(d.name()))
+            .filter(|d| fit(manifest, d.schema_text(), &[]).is_ok_and(|f| f.fits))
+            .collect()
+    }
+
     /// Whether it has an accepted offer of `type_name`.
     pub(crate) fn accepted(&self, type_name: &str) -> bool {
         self.own_offers

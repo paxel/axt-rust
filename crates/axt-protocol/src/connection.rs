@@ -655,7 +655,11 @@ impl<S: Store> Connection<S> {
     /// Sends `records`, each a record of a type the other app accepted in the
     /// connection or the deletion of one, under the version [`AxtNode::write_file`]
     /// gives it. A record goes without its links unless it is
-    /// [`OutgoingRecord::with_links`].
+    /// [`OutgoingRecord::with_links`]. Ahead of the records, the app offers with a count
+    /// of 0 each extension type of the records whose description it knows, among
+    /// [`crate::NodeConfig::readers`] and the descriptions its store keeps, that fits the
+    /// other app's manifest and that it has not offered in the connection; the other
+    /// app's answer comes as [`ConnectionEvent::Answered`].
     ///
     /// # Errors
     ///
@@ -673,7 +677,7 @@ impl<S: Store> Connection<S> {
             .ok_or_else(|| not_now("the connection is not open"))?;
         let live = inner
             .live
-            .as_ref()
+            .as_mut()
             .filter(|live| live.has_peer_manifest())
             .ok_or_else(|| not_now("the other app's manifest is not in"))?;
         let accepted = |type_name: Option<&str>| match type_name {
@@ -681,6 +685,16 @@ impl<S: Store> Connection<S> {
             None => live.accepted_any(),
         };
         let messages = node.live_records(records, &peer, &accepted)?;
+        // The descriptions of the extension types go first, each with a count of 0 in an
+        // offer of its own, so that no offer outgrows a message (`spec/fields.md`,
+        // section 12.2).
+        let extensions = live.extensions_to_offer(node.extension_descriptions(records, false)?);
+        let mut offers = Vec::with_capacity(extensions.len());
+        for description in extensions {
+            let offer_id = new_record_id().map_err(Error::store)?;
+            offers.push(live.offer(&offer_id, &[(description.datum().clone(), 0)])?);
+        }
+        inner.outgoing.extend(offers);
         inner.outgoing.extend(messages);
         Ok(())
     }

@@ -1124,7 +1124,9 @@ impl Device {
         if declined {
             return Ok(None);
         }
-        if !missing.is_empty() {
+        if missing.is_empty() {
+            self.lack_extensions(sibling, &content, lacking);
+        } else {
             for print in missing {
                 let text = self
                     .text_of(r, &print)
@@ -1188,6 +1190,51 @@ impl Device {
             s.left.remove(&r);
         }
         Ok(Some(m))
+    }
+
+    /// The schemas of the extensions in the element parts of `content` that the device
+    /// holds with their description and that `sibling` has not answered, each lacking
+    /// with a count of 0 (`spec/fields.md`, section 12.2): the `CHANGE` does not name
+    /// them, so it does not wait for them.
+    fn lack_extensions(
+        &self,
+        sibling: &Key,
+        content: &Content,
+        lacking: &mut BTreeMap<SchemaPrint, (i64, String)>,
+    ) {
+        let Some(extension) = crate::schemas::axt_schema("axt.Extension") else {
+            return;
+        };
+        for (name, field) in &content.fields {
+            let (Some(key), false) = (parts::part_of(name).1, parts::is_within(name)) else {
+                continue;
+            };
+            let Some(datum) = field.value.as_deref().and_then(|v| v.strip_prefix(&[2])) else {
+                continue;
+            };
+            let Some((extension_name, print)) = extension
+                .decode_datum(datum)
+                .ok()
+                .and_then(|v| crate::node::extensions::extension_print(&v))
+                .filter(|(n, _)| n == key)
+            else {
+                continue;
+            };
+            let answered = self
+                .sib
+                .get(sibling)
+                .is_some_and(|s| s.accepted.contains(&print) || s.declined.contains(&print));
+            let Some(text) = self.schema(&print) else {
+                continue;
+            };
+            if answered
+                || wire::full_name(&text).as_deref() != Some(extension_name.as_str())
+                || self.description_of(&text).is_none()
+            {
+                continue;
+            }
+            lacking.entry(print).or_insert((0, text));
+        }
     }
 
     /// The record is no part of an answer to `sibling` any more.

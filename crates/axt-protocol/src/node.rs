@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 
+pub(crate) mod extensions;
 mod join;
 mod live;
 mod set;
@@ -585,7 +586,10 @@ impl<S: Store> AxtNode<S> {
     /// to it before and is no longer shared with it (`spec/shares.md`, sections 5.3 and
     /// 8.2). A record goes without its links (`spec/shares.md`, section 19.1) unless it is
     /// [`OutgoingRecord::with_links`], or `own_user` says that the receiver is an app of
-    /// the app's own user, which gets every record whole.
+    /// the app's own user, which gets every record whole. The description of each
+    /// extension type of the records that go along is in the file beside the records'
+    /// types, when the app knows it among [`NodeConfig::readers`] and the descriptions
+    /// its store keeps (`spec/fields.md`, section 12.2).
     ///
     /// The version of a record is a state stamp (`spec/sync.md`, section 2.2), kept in the
     /// store, that rises when the record's content changes.
@@ -609,6 +613,9 @@ impl<S: Store> AxtNode<S> {
     ) -> Result<Vec<u8>, Error> {
         self.not_removed()?;
         self.unfinished_join(None)?;
+        // The descriptions of the extension types go along in every file (`spec/envelope.md`,
+        // section 4.1; `spec/fields.md`, section 12.2).
+        let extensions = self.extension_descriptions(shared, own_user)?;
         let Self {
             store,
             signing_seed,
@@ -622,9 +629,13 @@ impl<S: Store> AxtNode<S> {
             public_key: *public_key,
         };
         let now = || now_ms(clock());
-        store.transaction(|store| {
-            write_file(store, &signer, manifest, &now, shared, receiver, own_user)
-        })
+        let outgoing = Outgoing {
+            shared,
+            receiver,
+            own_user,
+            extensions: &extensions,
+        };
+        store.transaction(|store| write_file(store, &signer, manifest, &now, &outgoing))
     }
 
     /// The app's own Ed25519 public key.
@@ -1511,16 +1522,29 @@ fn differs_from_state<S: Store>(
     }
 }
 
+/// What [`AxtNode::write_file`] writes: the records, the receiver, whether it is an app
+/// of the app's own user, and the descriptions of the extension types of the records.
+struct Outgoing<'r, 'a> {
+    shared: &'r [OutgoingRecord<'a>],
+    receiver: Option<&'r Key>,
+    own_user: bool,
+    extensions: &'r [TypeDescription],
+}
+
 /// Writes the file of [`AxtNode::write_file`] in the transaction on `store`.
 fn write_file<S: Store>(
     store: &mut S,
     signer: &Signer<'_>,
     manifest: &Value,
     now: &dyn Fn() -> i64,
-    shared: &[OutgoingRecord<'_>],
-    receiver: Option<&Key>,
-    own_user: bool,
+    outgoing: &Outgoing<'_, '_>,
 ) -> Result<Vec<u8>, Error> {
+    let Outgoing {
+        shared,
+        receiver,
+        own_user,
+        extensions,
+    } = *outgoing;
     let body = axt_body(
         "axt.Manifest",
         &revised_manifest(store, manifest)?,
@@ -1534,7 +1558,11 @@ fn write_file<S: Store>(
     if let Some(receiver) = receiver {
         datums.extend(withdrawals(store, signer, now, shared, receiver)?);
     }
-    signed_file(signer, &types, &datums)
+    signed_file(
+        signer,
+        &extensions::with_extensions(&types, extensions),
+        &datums,
+    )
 }
 
 /// The record messages of `shared` to `receiver`, or of an export, in the transaction on
@@ -2196,6 +2224,43 @@ pub(crate) mod tests {
                        "kind": {"axt.RelationField": {}}}),
             ],
         )
+    }
+
+    /// org.example.Card, a text with extensions.
+    pub(crate) fn card() -> TypeDescription {
+        object_type(
+            "org.example.Card",
+            vec![
+                text_field("text"),
+                json!({"name": "extensions", "doc": "The extensions.", "texts": {},
+                       "kind": {"axt.ExtensionField": {}}}),
+            ],
+        )
+    }
+
+    /// The extension type `name`, of one required text.
+    pub(crate) fn extension_type(name: &str) -> TypeDescription {
+        object_type(name, vec![text_field("text")])
+    }
+
+    /// A card of `text` with the extensions `extensions`, each its name and its data.
+    pub(crate) fn card_value(text: &str, extensions: Vec<(&str, Vec<u8>)>) -> Value {
+        let extensions = extensions
+            .into_iter()
+            .map(|(name, data)| record(vec![("name", s(name)), ("data", Value::Bytes(data))]))
+            .collect();
+        record(vec![
+            ("text", s(text)),
+            ("extensions", Value::Array(extensions)),
+        ])
+    }
+
+    /// The `data` of an extension of `extension`, of one text.
+    pub(crate) fn extension_data(extension: &TypeDescription, text: &str) -> Vec<u8> {
+        extension
+            .schema()
+            .encode_single_object(&record(vec![("text", s(text))]))
+            .unwrap()
     }
 
     fn take(type_name: &str) -> Value {
@@ -3489,5 +3554,93 @@ pub(crate) mod tests {
             Some(ErrorCode::VersionInvalid)
         );
         assert!(read_record(node.store(), &id).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_file_carries_the_descriptions_of_the_extension_types_the_app_knows() {
+        let (card, cat, dog) = (
+            card(),
+            extension_type("org.example.CatExtension"),
+            extension_type("org.example.DogExtension"),
+        );
+        let mut sender = open(
+            "node a",
+            manifest("Sender", &[]),
+            vec![card.clone(), cat.clone()],
+        );
+        // The store keeps the description of a type the app wrote with, not a reader.
+        sender
+            .create(
+                &new_record_id().unwrap(),
+                &dog,
+                &record(vec![("text", s("rex"))]),
+            )
+            .unwrap();
+        let reader = open("node b", manifest("Reader", &[]), vec![]);
+        let b = TestKey::named("node b").public;
+        let unknown = [vec![0xc3, 0x01], vec![9; 8], vec![0]].concat();
+        let value = card_value(
+            "tom",
+            vec![
+                ("org.example.CatExtension", extension_data(&cat, "tasso")),
+                ("org.example.DogExtension", extension_data(&dog, "chip")),
+                ("org.example.Unknown", unknown),
+            ],
+        );
+        let prints = |file: &[u8]| -> BTreeSet<[u8; 8]> {
+            reader
+                .inspect(file)
+                .unwrap()
+                .file
+                .schemas
+                .into_keys()
+                .collect()
+        };
+        let id = new_record_id().unwrap();
+
+        // With its extensions, a record brings the descriptions of the types it knows:
+        // from the readers and from the store; the unknown one goes without.
+        let file = sender
+            .write_file(
+                &[OutgoingRecord::new(&id, &card, value.clone()).with_links()],
+                Some(&b),
+                false,
+            )
+            .unwrap();
+        let expected = BTreeSet::from([
+            card.fingerprint().0,
+            cat.fingerprint().0,
+            dog.fingerprint().0,
+        ]);
+        assert_eq!(prints(&file), expected);
+        // An export to the app's own user takes every record whole.
+        let file = sender
+            .write_file(
+                &[OutgoingRecord::new(&id, &card, value.clone())],
+                None,
+                true,
+            )
+            .unwrap();
+        assert_eq!(prints(&file), expected);
+
+        // Without its extensions, the record brings no description of theirs.
+        let file = sender
+            .write_file(&[OutgoingRecord::new(&id, &card, value)], Some(&b), false)
+            .unwrap();
+        assert_eq!(prints(&file), BTreeSet::from([card.fingerprint().0]));
+
+        // A description of another full name than the extension's is not the extension's.
+        let other = card_value(
+            "tom",
+            vec![("org.example.Other", extension_data(&cat, "x"))],
+        );
+        let file = sender
+            .write_file(
+                &[OutgoingRecord::new(&id, &card, other).with_links()],
+                Some(&b),
+                false,
+            )
+            .unwrap();
+        assert_eq!(prints(&file), BTreeSet::from([card.fingerprint().0]));
     }
 }

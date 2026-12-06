@@ -8,7 +8,9 @@ use std::time::Duration;
 use super::*;
 use crate::Error;
 use crate::device_sets::fixtures::TestKey;
-use crate::node::tests::{MemoryStore, manifest, memo, memo_value, open};
+use crate::node::tests::{
+    MemoryStore, card, card_value, extension_data, extension_type, manifest, memo, memo_value, open,
+};
 use crate::node::{OutgoingRecord, RecordChangeKind};
 
 const ID: &str = "3f2c8a5e-9b1d-4c7e-8a6f-2d4b5c6e7f80";
@@ -868,4 +870,155 @@ fn a_removal_that_arrives_elsewhere_ends_the_live_connections() {
         to_a.offer(&[(&memo(), 0)]).unwrap_err().code(),
         Some(crate::ErrorCode::NotAccepted)
     );
+}
+
+#[test]
+fn a_record_brings_the_descriptions_of_its_extension_types_that_fit() {
+    let (card, cat, dog) = (
+        card(),
+        extension_type("org.example.CatExtension"),
+        extension_type("org.example.DogExtension"),
+    );
+    let a = open(
+        "node a",
+        manifest("Sender", &[]),
+        vec![card.clone(), cat.clone(), dog.clone()],
+    );
+    // B takes cards and the cat extension, not the dog extension.
+    let b = open(
+        "node b",
+        manifest(
+            "Receiver",
+            &["org.example.Card", "org.example.CatExtension"],
+        ),
+        vec![card.clone()],
+    );
+    let (a, b): (Node, Node) = (Arc::new(Mutex::new(a)), Arc::new(Mutex::new(b)));
+    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", false, FAST).unwrap();
+    let address = listener.local_addr().unwrap();
+    let b_key = TestKey::named("node b").public;
+    let to_b =
+        AxtNode::connect_with(&a, &code(b_key, address), callbacks(&Got::default()), FAST).unwrap();
+    let b_got = Got::default();
+    let from_a = listener.accept(callbacks(&b_got)).unwrap();
+    wait_for(&from_a, |e| {
+        matches!(e, ConnectionEvent::KeyUnknown { .. }).then_some(())
+    });
+    from_a.accept_key().unwrap();
+    wait_for(&to_b, |e| matches!(e, ConnectionEvent::Ready).then_some(()));
+    let offer_id = to_b.offer(&[(&card, 2)]).unwrap();
+    wait_for(&from_a, |e| {
+        matches!(e, ConnectionEvent::OfferWaiting { .. }).then_some(())
+    });
+    from_a
+        .answer_offer(&offer_id, &["org.example.Card"])
+        .unwrap();
+    wait_for(&to_b, |e| {
+        matches!(e, ConnectionEvent::Answered { .. }).then_some(())
+    });
+
+    // The card goes with its extensions: of their types, A offers the one that fits B's
+    // manifest ahead of it; the unknown one goes without.
+    let unknown = [vec![0xc3, 0x01], vec![9; 8], vec![0]].concat();
+    let value = card_value(
+        "tom",
+        vec![
+            ("org.example.CatExtension", extension_data(&cat, "tasso")),
+            ("org.example.DogExtension", extension_data(&dog, "chip")),
+            ("org.example.Unknown", unknown),
+        ],
+    );
+    let record = [OutgoingRecord::new(ID, &card, value.clone()).with_links()];
+    to_b.send(&record).unwrap();
+    let (offer_id, types) = wait_for(&from_a, |e| match e {
+        ConnectionEvent::OfferWaiting { offer_id, types } => {
+            Some((offer_id.clone(), types.clone()))
+        }
+        _ => None,
+    });
+    let prints: Vec<_> = types.iter().map(|t| t.fingerprint().0).collect();
+    assert_eq!(prints, vec![cat.fingerprint().0]);
+    // The record does not wait for the answer.
+    wait_for(&to_b, |e| {
+        matches!(e, ConnectionEvent::Acknowledged { .. }).then_some(())
+    });
+    assert_eq!(b_got.lock().unwrap()[0].value, Some(value.clone()));
+    from_a
+        .answer_offer(&offer_id, &["org.example.CatExtension"])
+        .unwrap();
+    let answered = wait_for(&to_b, |e| match e {
+        ConnectionEvent::Answered {
+            type_name,
+            accepted,
+        } => Some((type_name.clone(), *accepted)),
+        _ => None,
+    });
+    assert_eq!(answered, ("org.example.CatExtension".to_owned(), true));
+
+    // A type offered in the connection is not offered again: the next record comes
+    // alone.
+    let id = new_id();
+    to_b.send(&[OutgoingRecord::new(&id, &card, value).with_links()])
+        .unwrap();
+    let acknowledged = wait_for(&to_b, |e| match e {
+        ConnectionEvent::Acknowledged { id, .. } => Some(id.clone()),
+        _ => None,
+    });
+    assert_eq!(acknowledged, id);
+    while let Some(event) = from_a.next_event_within(Duration::from_millis(200)) {
+        assert!(!matches!(event, ConnectionEvent::OfferWaiting { .. }));
+    }
+
+    to_b.close();
+    closed(&to_b);
+    closed(&from_a);
+}
+
+#[test]
+fn a_device_offers_its_sibling_the_descriptions_of_the_extension_types() {
+    use crate::device_sets::fixtures::device_add;
+    let chain = device_add(&TestKey::named("node a"), &TestKey::named("node b"));
+    let (card, cat) = (card(), extension_type("org.example.CatExtension"));
+    // Only A knows the extension type, as a reader; its manifest takes neither type.
+    let device = |name: &str, readers: Vec<TypeDescription>| {
+        let mut node = open(name, manifest("Notes", &[]), readers);
+        node.live_chain(&chain).unwrap();
+        Arc::new(Mutex::new(node))
+    };
+    let a = device("node a", vec![card.clone(), cat.clone()]);
+    let b = device("node b", vec![card.clone()]);
+    let (a_got, b_got) = (Got::default(), Got::default());
+    let (to_a, _from_b) = connect_set(&a, &b, &a_got, &b_got);
+    let kept = format!("description/{}", crate::value::hex(&cat.fingerprint().0));
+    assert!(!b.lock().unwrap().store().data.contains_key(&kept));
+
+    let unknown = [vec![0xc3, 0x01], vec![9; 8], vec![0]].concat();
+    let value = card_value(
+        "tom",
+        vec![
+            ("org.example.CatExtension", extension_data(&cat, "tasso")),
+            ("org.example.Unknown", unknown),
+        ],
+    );
+    a.lock().unwrap().create(ID, &card, &value).unwrap();
+    assert_eq!(next_change(&b_got).value, Some(value));
+    // B accepts every offer of a sibling and keeps the description it brings.
+    for _ in 0..1000 {
+        if b.lock().unwrap().store().data.contains_key(&kept) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let b_node = b.lock().unwrap();
+    let held = b_node
+        .store()
+        .data
+        .get(&kept)
+        .expect("the extension's description");
+    let held = TypeDescription::from_json(&serde_json::from_slice(held).unwrap()).unwrap();
+    assert_eq!(held.fingerprint().0, cat.fingerprint().0);
+    drop(b_node);
+
+    to_a.close();
+    closed(&to_a);
 }

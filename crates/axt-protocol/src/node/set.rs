@@ -242,6 +242,11 @@ impl<S: Store> AxtNode<S> {
             }
             let (mut device, snapshot) = Device::load(store, Transient::live(seed, now, channels))?;
             device.follow_set(&own.current, &own.removed, &open);
+            // The device offers the descriptions of extension types among the readers
+            // as well (`spec/fields.md`, section 12.2).
+            for reader in readers.values() {
+                device.hold_description(reader);
+            }
             let (value, sent) = step(store, &mut device, readers)?;
             device.save(store, &snapshot)?;
             let passed = device.take_passed();
