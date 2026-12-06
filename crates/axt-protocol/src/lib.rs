@@ -57,8 +57,8 @@ pub use error::{Error, ErrorCode};
 pub use file_reader::{FileRecordResult, RecordResult};
 pub use keys::{EncryptionSeed, SigningSeed};
 pub use node::{
-    AxtNode, Clock, FilePreview, FileResult, Link, NodeConfig, OutgoingRecord, RecordAddress,
-    RecordChange, Store, new_record_id,
+    AxtNode, ChangeKind, Clock, FilePreview, FileResult, Link, NodeConfig, OutgoingRecord,
+    RecordAddress, RecordChange, Store, new_record_id,
 };
 pub use records::{DeleteWithLocalChanges, LocalChanges, Outcome, RecordPolicy};
 pub use schema::{Fingerprint, Schema};

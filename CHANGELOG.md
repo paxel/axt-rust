@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.2.0]
 
+### Changed
+
+- A received change says what happened to the record, `RecordChange::kind`: changed, deleted, undeleted or withdrawn; 0.1.1 reported a deletion only as `value: None` ([axtrs-19](https://github.com/paxel/axt-rust/issues/23)).
+
 ### Security
 
 - `axt-protocol` requires curve25519-dalek 5.1.0, which fixes RUSTSEC-2026-0620 in the AVX-512 backend ([axtrs-16](https://github.com/paxel/axt-rust/issues/17)).

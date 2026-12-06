@@ -93,10 +93,26 @@ pub struct RecordChange {
     /// The record's type, or `None` for a tombstone of a record never seen.
     pub type_name: Option<String>,
     /// The record as the app now holds it, merged with its user's changes; `None` when
-    /// the record is deleted or withdrawn.
+    /// [`RecordChange::kind`] is [`ChangeKind::Deleted`] or [`ChangeKind::Withdrawn`].
     pub value: Option<Value>,
     /// [`Outcome::Applied`], [`Outcome::Merged`] or [`Outcome::Withdrawn`].
     pub outcome: Outcome,
+    /// What happened to the record.
+    pub kind: ChangeKind,
+}
+
+/// What happened to a received record, as [`RecordChange::kind`] gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChangeKind {
+    /// The record is there, new or with a changed value.
+    Changed,
+    /// The sender deleted the record.
+    Deleted,
+    /// A deletion was taken back, and the record is there again. Not reported yet: it
+    /// comes with device sets, whose devices can take back a deletion.
+    Undeleted,
+    /// The sender withdrew the record: it is no longer shared with the app.
+    Withdrawn,
 }
 
 /// A record of a sender, or of the app itself, by the sender's name as
@@ -480,6 +496,13 @@ impl<S: Store> AxtNode<S> {
                             type_name: applied.held.type_name.clone(),
                             value: applied.value.clone(),
                             outcome: applied.outcome,
+                            kind: if applied.outcome == Outcome::Withdrawn {
+                                ChangeKind::Withdrawn
+                            } else if applied.value.is_some() {
+                                ChangeKind::Changed
+                            } else {
+                                ChangeKind::Deleted
+                            },
                         },
                     )?;
                 }
@@ -1776,6 +1799,62 @@ pub(crate) mod tests {
         assert_eq!(held.borrow()[&id], None);
         let file = write(vec![]);
         assert!(read(&mut reader, &file, true, &held).records.is_empty());
+    }
+
+    /// The kinds of the changes that applying `file` reports.
+    fn kinds(node: &mut AxtNode<MemoryStore>, file: &[u8], held: &Held) -> Vec<ChangeKind> {
+        let preview = node.inspect(file).unwrap();
+        let mut kinds = Vec::new();
+        node.apply(
+            &preview,
+            true,
+            |_, change| {
+                kinds.push(change.kind);
+                held.borrow_mut().insert(change.id, change.value);
+                Ok(())
+            },
+            |_, _, id| Ok(held.borrow().get(id).cloned().flatten()),
+        )
+        .unwrap();
+        kinds
+    }
+
+    #[test]
+    fn a_change_says_whether_the_record_changed_was_deleted_or_was_withdrawn() {
+        let memo = memo();
+        let mut sender = open("node a", manifest("Sender", &["org.example.Memo"]), vec![]);
+        let mut reader = open(
+            "node b",
+            manifest("Reader", &["org.example.Memo"]),
+            vec![memo.clone()],
+        );
+        let b = TestKey::named("node b").public;
+        let (kept, gone) = (new_record_id().unwrap(), new_record_id().unwrap());
+        let held = Held::default();
+        let mut write = |records: Vec<OutgoingRecord<'_>>| {
+            sender.write_file(&records, Some(&b), false).unwrap()
+        };
+
+        let file = write(vec![
+            OutgoingRecord::new(&kept, &memo, memo_value("vet", "")),
+            OutgoingRecord::new(&gone, &memo, memo_value("cat", "")),
+        ]);
+        assert_eq!(
+            kinds(&mut reader, &file, &held),
+            [ChangeKind::Changed, ChangeKind::Changed]
+        );
+        let file = write(vec![
+            OutgoingRecord::new(&kept, &memo, memo_value("vet at 10", "")),
+            OutgoingRecord::deleted(&gone),
+        ]);
+        assert_eq!(
+            kinds(&mut reader, &file, &held),
+            [ChangeKind::Changed, ChangeKind::Deleted]
+        );
+        assert_eq!(held.borrow()[&gone], None);
+        let file = write(vec![]);
+        assert_eq!(kinds(&mut reader, &file, &held), [ChangeKind::Withdrawn]);
+        assert_eq!(held.borrow()[&kept], None);
     }
 
     #[test]
