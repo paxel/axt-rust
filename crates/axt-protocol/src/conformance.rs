@@ -4,6 +4,7 @@
 //! It is a test tool, not part of the public API.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::net::IpAddr;
 
 use serde_json::{Map, Value as Json, json};
 use sha2::{Digest, Sha256};
@@ -25,6 +26,7 @@ use crate::proposals::{
     HeldOwnerRecord, OpenProposal, OwnRecord, OwnerManifest, OwnerState, ProposalAnswer,
     ProposalOwner, ProposalProposer, ProposalReceiver, Stop,
 };
+use crate::qr::{self, QrPayload};
 use crate::record_decoder;
 use crate::records::{
     self, Applied, DeleteWithLocalChanges, ElementKey, ElementMerge, HeldRecord, HeldState,
@@ -43,7 +45,7 @@ use crate::zone_rules::{self, Anchor, DateTime, Duration, TzdbZoneRules, WallClo
 /// is listed only once all of its vectors pass.
 pub const IMPLEMENTED_CATEGORIES: &[&str] = &[
     "encoding", "bricks", "types", "time", "keys", "manifest", "records", "file", "protocol",
-    "shares",
+    "shares", "qr",
 ];
 
 /// The version of the vector file format the adapter reads.
@@ -174,6 +176,8 @@ fn operation(op: &str) -> Option<Operation> {
         "shared_value" => shared_value,
         "owner" => owner,
         "proposer" => proposer,
+        "parse_qr" => parse_qr,
+        "qr_text" => qr_text,
         _ => return None,
     })
 }
@@ -349,6 +353,39 @@ fn add_duration(input: &Map<String, Json>) -> Result<Json, Failure> {
     let sum = zone_rules::add_duration(&TzdbZoneRules, &date_time(input)?, duration)
         .ok_or_else(|| Failure::BadRequest("the sum is out of range".into()))?;
     Ok(accept(json!({"date_time": date_time_json(&sum)})))
+}
+
+/// `parse_qr` (section 5.8): the payload of the text of a QR code.
+fn parse_qr(input: &Map<String, Json>) -> Result<Json, Failure> {
+    let payload = QrPayload::parse(string(input, "text")?)?;
+    let local = payload.local.map_or(Json::Null, |local| {
+        let addresses: Vec<String> = local
+            .addresses
+            .iter()
+            .map(|address| match address {
+                IpAddr::V4(v4) => hex(&v4.octets()),
+                IpAddr::V6(v6) => hex(&v6.octets()),
+            })
+            .collect();
+        json!({"addresses": addresses, "port": local.port})
+    });
+    let relay = payload.relay.map_or(
+        Json::Null,
+        |relay| json!({"url": relay.url, "mailbox": hex(&relay.mailbox)}),
+    );
+    Ok(accept(json!({"payload": {
+        "signing_key": hex(&payload.signing_key),
+        "encryption_key": payload.encryption_key.map(|key| hex(&key)),
+        "local": local,
+        "relay": relay,
+        "join": payload.join,
+    }})))
+}
+
+/// `qr_text` (section 5.8): the text of a payload, its bytes as they are.
+fn qr_text(input: &Map<String, Json>) -> Result<Json, Failure> {
+    let text = qr::text_of_payload(&bytes(input.get("payload"))?);
+    Ok(accept(json!({"text": text})))
 }
 
 /// A rejection with `code`, as an operation's result.
@@ -1996,7 +2033,7 @@ mod tests {
             answer["output"]["categories"],
             json!([
                 "encoding", "bricks", "types", "time", "keys", "manifest", "records", "file",
-                "protocol", "shares"
+                "protocol", "shares", "qr"
             ])
         );
     }

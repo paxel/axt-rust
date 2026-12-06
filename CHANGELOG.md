@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - `TypeDescription::encode`, `decode` and `decode_from` store a single value of a type and read it back, also with a newer version of the type, in the Avro binary encoding ([axtrs-20](https://github.com/paxel/axt-rust/issues/24)).
+- `QrPayload` makes the text of the QR code an app shows (`to_text`) and reads a scanned one by every rule of AXT (`parse`): the signing key, the local addresses and port, the relay and its mailbox, and whether it is a join code; the new error codes `QR_INVALID` and `QR_VERSION_UNSUPPORTED` reject a text that breaks them ([axtrs-21](https://github.com/paxel/axt-rust/issues/25)).
 
 ### Changed
 

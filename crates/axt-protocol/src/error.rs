@@ -46,6 +46,11 @@ pub enum ErrorCode {
     DescriptionInvalid,
     /// `FILE_REJECTED`: a file rejected as a whole.
     FileRejected,
+    /// `QR_INVALID`: a QR text or payload that breaks a rule of `spec/transports.md`,
+    /// section 3.
+    QrInvalid,
+    /// `QR_VERSION_UNSUPPORTED`: a QR payload whose first byte is not `01`.
+    QrVersionUnsupported,
     /// `OFFER_INVALID`: an offer that breaks a rule.
     OfferInvalid,
     /// `NOT_ACCEPTED`: a record of a type the receiver did not accept.
@@ -56,7 +61,7 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// Every code, in the order of the specification.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 25] = [
         Self::TooLarge,
         Self::FormatUnsupported,
         Self::InvalidMessage,
@@ -77,6 +82,8 @@ impl ErrorCode {
         Self::TypeChanged,
         Self::DescriptionInvalid,
         Self::FileRejected,
+        Self::QrInvalid,
+        Self::QrVersionUnsupported,
         Self::OfferInvalid,
         Self::NotAccepted,
         Self::ProposalsNotTaken,
@@ -106,6 +113,8 @@ impl ErrorCode {
             Self::TypeChanged => "TYPE_CHANGED",
             Self::DescriptionInvalid => "DESCRIPTION_INVALID",
             Self::FileRejected => "FILE_REJECTED",
+            Self::QrInvalid => "QR_INVALID",
+            Self::QrVersionUnsupported => "QR_VERSION_UNSUPPORTED",
             Self::OfferInvalid => "OFFER_INVALID",
             Self::NotAccepted => "NOT_ACCEPTED",
             Self::ProposalsNotTaken => "PROPOSALS_NOT_TAKEN",
@@ -203,15 +212,19 @@ mod tests {
         for code in ErrorCode::ALL {
             assert_eq!(ErrorCode::from_name(code.as_str()), Some(code));
         }
-        assert_eq!(ErrorCode::from_name("QR_INVALID"), None);
+        assert_eq!(
+            ErrorCode::from_name("QR_INVALID"),
+            Some(ErrorCode::QrInvalid)
+        );
+        assert_eq!(ErrorCode::from_name("NO_SUCH_CODE"), None);
     }
 
     #[test]
     fn the_codes_are_those_of_the_specification() {
         let names: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();
-        assert_eq!(names.len(), 23);
+        assert_eq!(names.len(), 25);
         assert_eq!(names[0], "TOO_LARGE");
-        assert_eq!(names[22], "PROPOSALS_NOT_TAKEN");
+        assert_eq!(names[24], "PROPOSALS_NOT_TAKEN");
     }
 
     #[test]

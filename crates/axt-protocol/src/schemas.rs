@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use crate::schema::Schema;
 
 /// The JSON text of each schema, by full name.
-const TEXTS: [(&str, &str); 23] = [
+const TEXTS: [(&str, &str); 24] = [
     ("axt.Accept", include_str!("../schemas/Accept.avsc")),
     ("axt.Ack", include_str!("../schemas/Ack.avsc")),
     ("axt.Change", include_str!("../schemas/Change.avsc")),
@@ -33,6 +33,7 @@ const TEXTS: [(&str, &str); 23] = [
         "axt.ProposalReply",
         include_str!("../schemas/ProposalReply.avsc"),
     ),
+    ("axt.QrPayload", include_str!("../schemas/QrPayload.avsc")),
     ("axt.Relation", include_str!("../schemas/Relation.avsc")),
     ("axt.Resync", include_str!("../schemas/Resync.avsc")),
     ("axt.Time", include_str!("../schemas/Time.avsc")),

@@ -53,6 +53,12 @@ pub(crate) const MANIFEST_PURPOSE_TRANSLATIONS: usize = 64;
 pub(crate) const MANIFEST_LANGUAGE_TAG: usize = 35;
 /// `transports.relay_url`: the most bytes of the base URL of a relay.
 pub(crate) const TRANSPORTS_RELAY_URL: usize = 256;
+/// `transports.qr_addresses`: the most addresses in the local part of a QR payload.
+pub(crate) const TRANSPORTS_QR_ADDRESSES: usize = 4;
+/// `transports.qr_payload`: the most bytes of a QR payload.
+pub(crate) const TRANSPORTS_QR_PAYLOAD: usize = 432;
+/// `transports.qr_text`: the most characters of the text of a QR code.
+pub(crate) const TRANSPORTS_QR_TEXT: usize = 696;
 /// `protocol.error_field`: the most bytes of the field path of an error.
 pub(crate) const PROTOCOL_ERROR_FIELD: usize = 1024;
 /// `protocol.offer_types`: the most entries of `types` in one `OFFER`, `ACCEPT` or
@@ -151,6 +157,9 @@ mod tests {
             ),
             ("manifest.language_tag", MANIFEST_LANGUAGE_TAG as u64),
             ("transports.relay_url", TRANSPORTS_RELAY_URL as u64),
+            ("transports.qr_addresses", TRANSPORTS_QR_ADDRESSES as u64),
+            ("transports.qr_payload", TRANSPORTS_QR_PAYLOAD as u64),
+            ("transports.qr_text", TRANSPORTS_QR_TEXT as u64),
             ("protocol.error_field", PROTOCOL_ERROR_FIELD as u64),
             ("fields.depth", FIELDS_DEPTH as u64),
             ("fields.long_default", FIELDS_LONG_DEFAULT),

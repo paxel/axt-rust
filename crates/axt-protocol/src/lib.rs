@@ -31,6 +31,7 @@ mod manifest;
 mod node;
 #[cfg(feature = "conformance")]
 mod proposals;
+mod qr;
 mod record_decoder;
 mod records;
 mod relation_index;
@@ -60,6 +61,7 @@ pub use node::{
     AxtNode, Clock, FilePreview, FileResult, Link, NodeConfig, OutgoingRecord, RecordAddress,
     RecordChange, RecordChangeKind, Store, new_record_id,
 };
+pub use qr::{QrLocal, QrPayload, QrRelay};
 pub use records::{DeleteWithLocalChanges, LocalChanges, Outcome, RecordPolicy};
 pub use schema::{Fingerprint, Schema};
 pub use type_description::TypeDescription;
