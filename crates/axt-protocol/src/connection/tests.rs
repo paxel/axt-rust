@@ -954,6 +954,19 @@ fn a_record_brings_the_descriptions_of_its_extension_types_that_fit() {
         _ => None,
     });
     assert_eq!(answered, ("org.example.CatExtension".to_owned(), true));
+    // B keeps the description it accepted, and sends it on with the extension.
+    let c = TestKey::named("node c").public;
+    let file = b
+        .lock()
+        .unwrap()
+        .write_file(
+            &[OutgoingRecord::new(new_id(), &card, value.clone()).with_links()],
+            Some(&c),
+            false,
+        )
+        .unwrap();
+    let schemas = crate::file_reader::check_file(&file).unwrap().schemas;
+    assert!(schemas.contains_key(&cat.fingerprint().0));
 
     // A type offered in the connection is not offered again: the next record comes
     // alone.

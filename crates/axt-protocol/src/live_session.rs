@@ -62,6 +62,8 @@ struct Current {
     schema: Schema,
     text: String,
     accepted: bool,
+    /// The offered description.
+    description: TypeDescription,
 }
 
 /// A type the app offered: the offer's id and the other app's answer, once it has one.
@@ -231,6 +233,8 @@ pub(crate) struct LiveApp {
     // What happened since the connection last looked.
     /// The offers whose types wait for the user: the offer's id and the types.
     waiting: Vec<(String, Vec<TypeDescription>)>,
+    /// The descriptions of the other app's types it accepted, for the store to keep.
+    accepted_descriptions: Vec<TypeDescription>,
     /// The answers of the other app to the app's offers taken: the type, accepted.
     answered: Vec<(String, bool)>,
     /// The outcomes of the app's record messages taken: the id, the version, the outcome.
@@ -283,6 +287,7 @@ impl LiveApp {
             outcomes: HashMap::new(),
             errors: Vec::new(),
             waiting: Vec::new(),
+            accepted_descriptions: Vec::new(),
             answered: Vec::new(),
             acked: Vec::new(),
         })
@@ -375,6 +380,11 @@ impl LiveApp {
         std::mem::take(&mut self.waiting)
     }
 
+    /// The descriptions of the other app's types it accepted since the last call.
+    pub(crate) fn take_accepted_descriptions(&mut self) -> Vec<TypeDescription> {
+        std::mem::take(&mut self.accepted_descriptions)
+    }
+
     /// The answers to the app's offers taken since the last call: the type, accepted.
     pub(crate) fn take_answered(&mut self) -> Vec<(String, bool)> {
         std::mem::take(&mut self.answered)
@@ -414,6 +424,9 @@ impl LiveApp {
             };
             let take = accepted.contains(&name.as_str());
             current.accepted = take;
+            if take {
+                self.accepted_descriptions.push(current.description.clone());
+            }
             *answer = if take { "ACCEPT" } else { "NOT_WANTED" }.to_owned();
             new.push((name.clone(), answer.clone()));
         }
@@ -758,6 +771,9 @@ impl LiveApp {
                     if answer.is_empty() {
                         waiting.push(described.clone());
                     }
+                    if answer == "ACCEPT" {
+                        self.accepted_descriptions.push(described.clone());
+                    }
                     self.current.insert(
                         name.clone(),
                         Current {
@@ -766,6 +782,7 @@ impl LiveApp {
                             schema: described.schema().clone(),
                             text: described.schema_text().to_owned(),
                             accepted: answer == "ACCEPT",
+                            description: described.clone(),
                         },
                     );
                 }

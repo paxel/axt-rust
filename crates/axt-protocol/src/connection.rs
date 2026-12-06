@@ -602,17 +602,20 @@ impl<S: Store> Connection<S> {
     /// # Errors
     ///
     /// `NOT_ACCEPTED` before the connection is open and once the app's key is removed
-    /// from its set; otherwise only when the answer cannot be written.
+    /// from its set; otherwise only when the answer cannot be written, or
+    /// [`Error::Store`] when the store fails to keep the descriptions of the accepted
+    /// types, which [`Connection::send`] and [`AxtNode::write_file`] send along with the
+    /// extensions of those types.
     pub fn answer_offer(&self, offer_id: &str, accepted: &[&str]) -> Result<(), Error> {
         // Held while it signs: a removal is applied under this lock.
-        let node = lock(&self.node);
+        let mut node = lock(&self.node);
         node.not_removed()?;
         let mut inner = lock(&self.inner);
         let live = inner
             .live
             .as_mut()
             .ok_or_else(|| not_now("the connection is not open"))?;
-        let replies = live.answer_waiting(offer_id, accepted)?;
+        let replies = node.answer_offer(live, offer_id, accepted)?;
         inner.outgoing.extend(replies);
         Ok(())
     }

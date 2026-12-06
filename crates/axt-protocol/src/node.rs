@@ -535,6 +535,9 @@ impl<S: Store> AxtNode<S> {
                 removed: &BTreeSet::new(),
             };
             let results = read_file_records(file, reader, &mut held, &mut current, policy);
+            for type_description in file.schemas.values() {
+                keep_received(store, type_description)?;
+            }
             for read in &results {
                 let Some(applied) = &read.applied else {
                     continue;
@@ -1285,6 +1288,18 @@ fn save_description<S: Store>(
         write_json(store, &key, &type_description.to_json())?;
     }
     Ok(())
+}
+
+/// Keeps the description of a type that arrived from another app, in a file or an
+/// accepted offer, with its schema, by its fingerprint: [`AxtNode::write_file`] and
+/// [`crate::Connection::send`] find it there for an extension of the type
+/// (`spec/fields.md`, section 12.2).
+fn keep_received<S: Store>(store: &mut S, type_description: &TypeDescription) -> Result<(), Error> {
+    let key = format!("schema/{}", hex(&type_description.fingerprint().0));
+    if store.read(&key).map_err(Error::store)?.is_none() {
+        write_json(store, &key, &json!(type_description.schema_text()))?;
+    }
+    save_description(store, type_description)
 }
 
 /// The description the store keeps for the fingerprint `print`.
@@ -3642,5 +3657,53 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert_eq!(prints(&file), BTreeSet::from([card.fingerprint().0]));
+    }
+
+    #[test]
+    fn a_description_received_in_a_file_goes_on_with_its_extension() {
+        let (card, cat) = (card(), extension_type("org.example.CatExtension"));
+        let mut a = open(
+            "node a",
+            manifest("A", &[]),
+            vec![card.clone(), cat.clone()],
+        );
+        let mut b = open(
+            "node b",
+            manifest("B", &["org.example.Card"]),
+            vec![card.clone()],
+        );
+        let (b_key, c_key) = (
+            TestKey::named("node b").public,
+            TestKey::named("node c").public,
+        );
+        let value = card_value(
+            "tom",
+            vec![("org.example.CatExtension", extension_data(&cat, "tasso"))],
+        );
+        let file = a
+            .write_file(
+                &[
+                    OutgoingRecord::new(new_record_id().unwrap(), &card, value.clone())
+                        .with_links(),
+                ],
+                Some(&b_key),
+                false,
+            )
+            .unwrap();
+        let held = Held::default();
+        assert_eq!(results(&read(&mut b, &file, true, &held)), ["APPLIED"]);
+
+        // B keeps the description that came in the file and sends it on with the extension.
+        let kept = format!("schema/{}", hex(&cat.fingerprint().0));
+        assert!(b.store().data.contains_key(&kept));
+        let file = b
+            .write_file(
+                &[OutgoingRecord::new(new_record_id().unwrap(), &card, value).with_links()],
+                Some(&c_key),
+                false,
+            )
+            .unwrap();
+        let schemas = b.inspect(&file).unwrap().file.schemas;
+        assert!(schemas.contains_key(&cat.fingerprint().0));
     }
 }

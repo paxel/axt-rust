@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 
 use super::{
     AxtNode, OutgoingRecord, RecordChange, RecordChangeKind, Signer, Store, axt_body, index,
-    load_held, load_own_set, load_receiver, now_ms, receive_chain_with_own_set, record_messages,
-    revised_manifest, save_held, save_senders,
+    keep_received, load_held, load_own_set, load_receiver, now_ms, receive_chain_with_own_set,
+    record_messages, revised_manifest, save_held, save_senders,
 };
 use crate::connection::Callbacks;
 use crate::device_sets::{Key, KeyState, KnownSender};
@@ -125,6 +125,14 @@ impl<S: Store> AxtNode<S> {
             ))
         });
         let Some((sender_key, id, key)) = record else {
+            if envelope::decode_message(message).is_ok_and(|e| e.kind == Kind::Offer) {
+                // The descriptions of the types it accepts are kept with the answer.
+                return self.store.transaction(|store| {
+                    let received = live.receive(message)?;
+                    keep_accepted(store, live)?;
+                    Ok(received)
+                });
+            }
             return live.receive(message);
         };
         let Self { store, readers, .. } = self;
@@ -199,6 +207,22 @@ impl<S: Store> AxtNode<S> {
         }
     }
 
+    /// The user's answer to the offer `offer_id` of the other app in `live`, as
+    /// [`LiveApp::answer_waiting`] gives it, with the descriptions of the types it
+    /// accepts kept in the same transaction of the store.
+    pub(crate) fn answer_offer(
+        &mut self,
+        live: &mut LiveApp,
+        offer_id: &str,
+        accepted: &[&str],
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        self.store.transaction(|store| {
+            let replies = live.answer_waiting(offer_id, accepted)?;
+            keep_accepted(store, live)?;
+            Ok(replies)
+        })
+    }
+
     /// The live messages of `shared`, the app's records shared with `to`, the other app
     /// of a live connection, each a `DATA` or a `DELETE` under its state stamp or the
     /// version of its content, as [`AxtNode::write_file`] gives them; `accepted` tells
@@ -258,4 +282,12 @@ impl<S: Store> AxtNode<S> {
             )
         })
     }
+}
+
+/// Keeps the descriptions of the types that `live` accepted since it was last asked.
+fn keep_accepted<S: Store>(store: &mut S, live: &mut LiveApp) -> Result<(), Error> {
+    for type_description in live.take_accepted_descriptions() {
+        keep_received(store, &type_description)?;
+    }
+    Ok(())
 }
