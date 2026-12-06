@@ -27,6 +27,8 @@ mod limits;
 mod links;
 #[cfg(feature = "conformance")]
 mod live_session;
+#[cfg(any(test, feature = "conformance"))]
+mod local;
 mod manifest;
 mod node;
 #[cfg(feature = "conformance")]

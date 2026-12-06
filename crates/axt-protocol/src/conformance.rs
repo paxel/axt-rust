@@ -21,6 +21,7 @@ use crate::file_reader;
 use crate::keys::{EncryptionSeed, SigningSeed};
 use crate::links;
 use crate::live_session::LiveApp;
+use crate::local::{self, Event as LocalEvent, Role, Session};
 use crate::manifest;
 use crate::proposals::{
     HeldOwnerRecord, OpenProposal, OwnRecord, OwnerManifest, OwnerState, ProposalAnswer,
@@ -45,7 +46,7 @@ use crate::zone_rules::{self, Anchor, DateTime, Duration, TzdbZoneRules, WallClo
 /// is listed only once all of its vectors pass.
 pub const IMPLEMENTED_CATEGORIES: &[&str] = &[
     "encoding", "bricks", "types", "time", "keys", "manifest", "records", "file", "protocol",
-    "shares", "qr",
+    "shares", "qr", "local",
 ];
 
 /// The version of the vector file format the adapter reads.
@@ -178,6 +179,8 @@ fn operation(op: &str) -> Option<Operation> {
         "proposer" => proposer,
         "parse_qr" => parse_qr,
         "qr_text" => qr_text,
+        "hello_frame" => hello_frame,
+        "connection" => connection,
         _ => return None,
     })
 }
@@ -386,6 +389,61 @@ fn parse_qr(input: &Map<String, Json>) -> Result<Json, Failure> {
 fn qr_text(input: &Map<String, Json>) -> Result<Json, Failure> {
     let text = qr::text_of_payload(&bytes(input.get("payload"))?);
     Ok(accept(json!({"text": text})))
+}
+
+/// The role of an end of a local connection, `client` or `server`.
+fn role(input: &Map<String, Json>) -> Result<Role, Failure> {
+    match string(input, "role")? {
+        "client" => Ok(Role::Client),
+        "server" => Ok(Role::Server),
+        other => Err(Failure::BadRequest(format!("no role {other}"))),
+    }
+}
+
+/// `hello_frame` (section 5.9): the `HELLO` frame of an end.
+fn hello_frame(input: &Map<String, Json>) -> Result<Json, Failure> {
+    let seed = SigningSeed::new(sized(input, "seed")?);
+    let frame = local::hello_frame(&seed, role(input)?, &sized(input, "certificate_sha256")?);
+    Ok(accept(json!({"frame": hex(&frame)})))
+}
+
+/// `connection` (section 5.9): what one end of a connection does with each frame of the
+/// other end, until it closes the connection.
+fn connection(input: &Map<String, Json>) -> Result<Json, Failure> {
+    let expected_key = match input.get("expected_key") {
+        None | Some(Json::Null) => None,
+        Some(_) => Some(sized(input, "expected_key")?),
+    };
+    let mut session = Session::new(
+        role(input)?,
+        sized(input, "certificate_sha256")?,
+        expected_key,
+    );
+    let mut steps = Vec::new();
+    for frame in input
+        .get("frames")
+        .and_then(Json::as_array)
+        .ok_or_else(|| Failure::BadRequest("frames is not an array".into()))?
+    {
+        let mut events = session.receive(&bytes(Some(frame))?);
+        if events.is_empty() {
+            // A frame shorter than its length says ends the connection within it.
+            events.extend(session.end());
+        }
+        for event in events {
+            steps.push(match event {
+                LocalEvent::Open(_) => "open",
+                LocalEvent::Message(_) => "message",
+                LocalEvent::Ping => "ping",
+                LocalEvent::TooLarge(_) => "too_large",
+                LocalEvent::Close => "close",
+            });
+        }
+        if steps.last() == Some(&"close") {
+            break;
+        }
+    }
+    Ok(json!({"steps": steps}))
 }
 
 /// A rejection with `code`, as an operation's result.
@@ -2033,7 +2091,7 @@ mod tests {
             answer["output"]["categories"],
             json!([
                 "encoding", "bricks", "types", "time", "keys", "manifest", "records", "file",
-                "protocol", "shares", "qr"
+                "protocol", "shares", "qr", "local"
             ])
         );
     }
