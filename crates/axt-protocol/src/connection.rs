@@ -50,11 +50,17 @@ pub type CurrentValue<S> = Box<dyn FnMut(&S, &str, &str) -> Result<Option<Value>
 /// store.
 pub struct Callbacks<S> {
     /// Gets each record that changes what the app holds, with the store for the app's
-    /// own writes. An error rolls the transaction back: the record is not acknowledged,
-    /// and the connection closes.
+    /// own writes. An error rolls the transaction back, and the record is not
+    /// acknowledged: an AXT error ([`Error::axt`]) is reported to the other app with an
+    /// `ERROR` of its code, and the connection goes on; a failure of the store
+    /// ([`Error::Store`]) closes the connection with [`ConnectionEvent::Failed`].
+    ///
+    /// A callback must not call a method of its own connection, whose thread it runs
+    /// on: it would wait for itself.
     pub on_record: OnRecord<S>,
     /// Gives the app's current value of a received record by its sender's name and its
-    /// id in lower case, or `None` for one its user deleted.
+    /// id in lower case, or `None` for one its user deleted. Its errors count as those
+    /// of `on_record`.
     pub current_value: CurrentValue<S>,
 }
 
@@ -110,8 +116,8 @@ pub enum ConnectionEvent {
         /// The error's code.
         code: String,
     },
-    /// The app's store or callbacks failed on a received record: its transaction was
-    /// rolled back, it is not acknowledged, and the connection closes.
+    /// The app's store failed on a received message: its transaction was rolled back,
+    /// the message is not acknowledged, and the connection closes.
     Failed {
         /// The failure.
         message: String,
@@ -415,10 +421,14 @@ impl<S: Store> Connection<S> {
     ///
     /// # Errors
     ///
-    /// `NOT_ACCEPTED` before [`ConnectionEvent::Ready`]; `DESCRIPTION_INVALID` for a type
+    /// `NOT_ACCEPTED` before [`ConnectionEvent::Ready`] or after the connection has
+    /// ended; `DESCRIPTION_INVALID` for a type
     /// that is no object type; [`Error::Store`] when the system gives no random bytes.
     pub fn offer(&self, types: &[(&TypeDescription, i64)]) -> Result<String, Error> {
         let mut inner = lock(&self.inner);
+        if inner.ended || inner.close {
+            return Err(not_now("the connection has ended"));
+        }
         if !inner.accepted {
             return Err(not_now("the other app's key is not accepted"));
         }
@@ -444,12 +454,15 @@ impl<S: Store> Connection<S> {
     ///
     /// # Errors
     ///
-    /// `NOT_ACCEPTED` before [`ConnectionEvent::Ready`] or for a record of a type
-    /// without an accepted offer; the errors of [`AxtNode::write_file`]. Nothing is sent
+    /// `NOT_ACCEPTED` before [`ConnectionEvent::Ready`], after the connection has ended,
+    /// or for a record of a type without an accepted offer; the errors of [`AxtNode::write_file`]. Nothing is sent
     /// then.
     pub fn send(&self, records: &[OutgoingRecord<'_>]) -> Result<(), Error> {
         let mut node = lock(&self.node);
         let mut inner = lock(&self.inner);
+        if inner.ended || inner.close {
+            return Err(not_now("the connection has ended"));
+        }
         let peer = inner
             .peer
             .ok_or_else(|| not_now("the connection is not open"))?;
@@ -529,7 +542,17 @@ impl Link {
 
     /// Sends a frame.
     fn frame(&mut self, frame: &[u8]) -> io::Result<()> {
-        self.tls.writer().write_all(frame)?;
+        // TLS takes a limited amount of plaintext at a time: what it took goes out before
+        // the rest is given to it.
+        let mut rest = frame;
+        while !rest.is_empty() {
+            let taken = self.tls.writer().write(rest)?;
+            self.flush()?;
+            if taken == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            rest = rest.get(taken..).unwrap_or_default();
+        }
         self.flush()
     }
 
@@ -667,12 +690,15 @@ impl<S: Store> Runner<S> {
             link.close();
             io::Error::other(why.to_owned())
         };
+        // The other end's HELLO may come with the end of the handshake.
+        let mut early = Vec::new();
         while link.tls.is_handshaking() {
             if late() {
                 return Err(failed(link, "the TLS handshake took too long"));
             }
-            if let Err(e) = link.flush().and_then(|()| link.read().map(|_| ())) {
-                return Err(failed(link, &e.to_string()));
+            match link.flush().and_then(|()| link.read()) {
+                Ok(plain) => early.extend(plain.unwrap_or_default()),
+                Err(e) => return Err(failed(link, &e.to_string())),
             }
         }
         link.flush()?;
@@ -689,16 +715,18 @@ impl<S: Store> Runner<S> {
         let hello = lock(&self.node).hello(role, &certificate);
         link.frame(&hello)?;
         let mut session = Session::new(role, certificate, expected);
+        let mut plain = early;
         loop {
-            if late() {
-                return Err(failed(link, "the HELLO took too long"));
+            if plain.is_empty() {
+                if late() {
+                    return Err(failed(link, "the HELLO took too long"));
+                }
+                plain = match link.read() {
+                    Ok(plain) => plain.unwrap_or_default(),
+                    Err(e) => return Err(failed(link, &e.to_string())),
+                };
             }
-            let plain = match link.read() {
-                Ok(Some(plain)) => plain,
-                Ok(None) => continue,
-                Err(e) => return Err(failed(link, &e.to_string())),
-            };
-            let mut events = session.receive(&plain).into_iter();
+            let mut events = session.receive(&std::mem::take(&mut plain)).into_iter();
             match events.next() {
                 None => {}
                 Some(local::Event::Open(peer)) => {

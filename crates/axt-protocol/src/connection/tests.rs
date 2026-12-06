@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::*;
+use crate::Error;
 use crate::device_sets::fixtures::TestKey;
 use crate::node::tests::{MemoryStore, manifest, memo, memo_value, open};
 use crate::node::{OutgoingRecord, RecordChangeKind};
@@ -167,6 +168,184 @@ fn two_apps_exchange_a_record_on_the_local_network() {
 
     to_b.close();
     closed(&to_b);
+    closed(&from_a);
+}
+
+/// Two apps whose connection is open, B having accepted A's key; B's records go to
+/// `on_record`.
+fn connected(
+    on_record: OnRecord<MemoryStore>,
+) -> (Node, Node, Connection<MemoryStore>, Connection<MemoryStore>) {
+    let (a, b) = nodes();
+    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", FAST).unwrap();
+    let address = listener.local_addr().unwrap();
+    let b_key = TestKey::named("node b").public;
+    let to_b = AxtNode::connect_with(
+        &a,
+        &[address],
+        Some(b_key),
+        callbacks(&Got::default()),
+        FAST,
+    )
+    .unwrap();
+    let from_a = listener
+        .accept(Callbacks {
+            on_record,
+            current_value: Box::new(|_, _, _| Ok(None)),
+        })
+        .unwrap();
+    wait_for(&from_a, |e| {
+        matches!(e, ConnectionEvent::KeyUnknown { .. }).then_some(())
+    });
+    from_a.accept_key().unwrap();
+    wait_for(&from_a, |e| {
+        matches!(e, ConnectionEvent::Ready).then_some(())
+    });
+    wait_for(&to_b, |e| matches!(e, ConnectionEvent::Ready).then_some(()));
+    (a, b, to_b, from_a)
+}
+
+/// A offers its memos and B's user accepts them.
+fn memos_accepted(to_b: &Connection<MemoryStore>, from_a: &Connection<MemoryStore>) {
+    let offer_id = to_b.offer(&[(&memo(), 0)]).unwrap();
+    wait_for(from_a, |e| {
+        matches!(e, ConnectionEvent::OfferWaiting { .. }).then_some(())
+    });
+    from_a
+        .answer_offer(&offer_id, &["org.example.Memo"])
+        .unwrap();
+    wait_for(to_b, |e| {
+        matches!(e, ConnectionEvent::Answered { .. }).then_some(())
+    });
+}
+
+fn new_id() -> String {
+    crate::node::new_record_id().unwrap()
+}
+
+#[test]
+fn a_record_larger_than_a_tls_buffer_travels_whole() {
+    let got = Got::default();
+    let recorded = Arc::clone(&got);
+    let (a, _b, to_b, from_a) = connected(Box::new(move |_, change| {
+        recorded.lock().unwrap().push(change);
+        Ok(())
+    }));
+    memos_accepted(&to_b, &from_a);
+    let id = new_id();
+    let large = "x".repeat(200 * 1024);
+    let memo = memo();
+    a.lock()
+        .unwrap()
+        .create(&id, &memo, &memo_value(&large, ""))
+        .unwrap();
+    to_b.send(&[OutgoingRecord::new(
+        id.clone(),
+        &memo,
+        memo_value(&large, ""),
+    )])
+    .unwrap();
+    let outcome = wait_for(&to_b, |e| match e {
+        ConnectionEvent::Acknowledged { outcome, .. } => Some(*outcome),
+        _ => None,
+    });
+    assert_eq!(outcome, Outcome::Applied);
+    assert_eq!(got.lock().unwrap()[0].value, Some(memo_value(&large, "")));
+    to_b.close();
+    closed(&from_a);
+}
+
+#[test]
+fn a_record_the_app_rejects_gets_an_error_and_not_an_ack() {
+    let (a, b, to_b, from_a) = connected(Box::new(|_, change| {
+        if change.value == Some(memo_value("bad", "")) {
+            return Err(Error::axt(
+                crate::ErrorCode::ValueInvalid,
+                "not for this app",
+            ));
+        }
+        Ok(())
+    }));
+    memos_accepted(&to_b, &from_a);
+    let (good, bad) = (new_id(), new_id());
+    let memo = memo();
+    let records = [
+        OutgoingRecord::new(good.clone(), &memo, memo_value("good", "")),
+        OutgoingRecord::new(bad.clone(), &memo, memo_value("bad", "")),
+    ];
+    to_b.send(&records).unwrap();
+    let mut acked = Vec::new();
+    let mut errors = Vec::new();
+    while acked.len() + errors.len() < 2 {
+        match to_b.next_event_within(Duration::from_secs(10)).unwrap() {
+            ConnectionEvent::Acknowledged { id, outcome, .. } => acked.push((id, outcome)),
+            ConnectionEvent::ErrorReceived { code } => errors.push(code),
+            _ => {}
+        }
+    }
+    assert_eq!(acked, [(good.clone(), Outcome::Applied)]);
+    assert_eq!(errors, ["VALUE_INVALID"]);
+    let a_key = crate::value::hex(&a.lock().unwrap().public_key());
+    let b_node = b.lock().unwrap();
+    assert!(
+        b_node
+            .store()
+            .data
+            .contains_key(&format!("record/{a_key}/{good}"))
+    );
+    assert!(
+        !b_node
+            .store()
+            .data
+            .contains_key(&format!("record/{a_key}/{bad}"))
+    );
+    drop(b_node);
+    assert!(!from_a.is_closed());
+    to_b.close();
+    closed(&from_a);
+}
+
+#[test]
+fn a_failure_of_the_store_closes_the_connection() {
+    let (_a, _b, to_b, from_a) = connected(Box::new(|_, _| Err(Error::Store("disk full".into()))));
+    memos_accepted(&to_b, &from_a);
+    let memo = memo();
+    to_b.send(&[OutgoingRecord::new(new_id(), &memo, memo_value("x", ""))])
+        .unwrap();
+    let message = wait_for(&from_a, |e| match e {
+        ConnectionEvent::Failed { message } => Some(message.clone()),
+        _ => None,
+    });
+    assert_eq!(message, "the store failed: disk full");
+    closed(&from_a);
+    closed(&to_b);
+    assert!(to_b.send(&[]).is_err());
+}
+
+#[test]
+fn an_offer_before_the_key_is_accepted_waits_for_it() {
+    let (a, b) = nodes();
+    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", FAST).unwrap();
+    let address = listener.local_addr().unwrap();
+    let b_key = TestKey::named("node b").public;
+    let got = Got::default();
+    let to_b = AxtNode::connect_with(&a, &[address], Some(b_key), callbacks(&got), FAST).unwrap();
+    let from_a = listener.accept(callbacks(&got)).unwrap();
+    wait_for(&to_b, |e| matches!(e, ConnectionEvent::Ready).then_some(()));
+    let offer_id = to_b.offer(&[(&memo(), 0)]).unwrap();
+    wait_for(&from_a, |e| {
+        matches!(e, ConnectionEvent::KeyUnknown { .. }).then_some(())
+    });
+    // Nothing of the offer shows while the user decides.
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(from_a.next_event_within(Duration::from_millis(1)).is_none());
+    from_a.accept_key().unwrap();
+    let offered = wait_for(&from_a, |e| match e {
+        ConnectionEvent::OfferWaiting { offer_id, .. } => Some(offer_id.clone()),
+        _ => None,
+    });
+    assert_eq!(offered, offer_id);
+    to_b.close();
     closed(&from_a);
 }
 

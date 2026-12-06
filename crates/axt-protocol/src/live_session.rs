@@ -20,7 +20,7 @@ use crate::manifest::{check_manifest, fit};
 use crate::record_decoder::{check_axt_names, decode_record};
 use crate::records::{
     ElementMerge, HeldRecord, Outcome, RecordKind, RecordMessage, RecordPolicy,
-    apply_record_message, checked_record_key, record_key,
+    apply_record_message, checked_record_key, element_merge_of, record_key,
 };
 use crate::schema::Schema;
 use crate::schemas::axt_schema;
@@ -465,6 +465,24 @@ impl LiveApp {
             fingerprint,
             field,
         )
+    }
+
+    /// The `ERROR` with `code` and `field` about `message` of the other app, a record
+    /// message whose outcome the app did not keep.
+    ///
+    /// # Errors
+    ///
+    /// Only when the app fails to write the `ERROR`.
+    pub(crate) fn report(
+        &self,
+        message: &[u8],
+        code: ErrorCode,
+        field: Option<String>,
+    ) -> Result<Vec<u8>, Error> {
+        let record = envelope::decode_message(message)
+            .ok()
+            .and_then(|envelope| envelope.record);
+        self.error(message, code, record.as_ref(), None, field)
     }
 
     /// The `TOO_LARGE` about a `MESSAGE` above `envelope.message` whose payload, discarded
@@ -1003,6 +1021,7 @@ impl LiveApp {
             }
         }
         let newer = held.as_ref().is_none_or(|h| record.version > h.version);
+        let mut elements = ElementMerge::default();
         let value = match &writer {
             Some((type_name, writer)) if newer => {
                 let reader = self
@@ -1011,10 +1030,21 @@ impl LiveApp {
                     .map(|text| Schema::parse(text))
                     .transpose()
                     .map_err(reject_with)?;
-                Some(
-                    decode_record(writer, reader.as_ref(), &envelope.body, true)
-                        .map_err(reject_with)?,
-                )
+                let value = decode_record(writer, reader.as_ref(), &envelope.body, true)
+                    .map_err(reject_with)?;
+                // Lists merged per element, as a file's records are (records.md, 6.2).
+                let readers = self
+                    .readers
+                    .iter()
+                    .map(|(name, text)| Ok((name.clone(), Schema::parse(text)?)))
+                    .collect::<Result<HashMap<_, _>, Error>>()
+                    .map_err(reject_with)?;
+                elements = element_merge_of(
+                    reader.as_ref().unwrap_or(writer),
+                    self.current.values().map(|c| &c.schema),
+                    readers,
+                );
+                Some(value)
             }
             // A DATA that is not newer is a duplicate or stale without being decoded;
             // the version rule settles it before it looks at the value.
@@ -1035,7 +1065,7 @@ impl LiveApp {
                 value: value.as_ref(),
             },
             &self.policy,
-            &ElementMerge::default(),
+            &elements,
         )
         .map_err(reject_with)?;
         self.owed_acks.push(AckEntry {

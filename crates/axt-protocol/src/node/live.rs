@@ -90,7 +90,9 @@ impl<S: Store> AxtNode<S> {
     /// record message of a known sender is processed in one transaction of the store:
     /// what the store holds of the record goes into `live`, and what `live` makes of it
     /// goes back into the store and, when it changes the record, to `on_record`. When the
-    /// transaction fails, the acknowledgement `live` owes for it is dropped.
+    /// transaction fails, the acknowledgement `live` owes for it is dropped: an AXT error
+    /// of the app's callbacks is reported to the other app with an `ERROR` of its code,
+    /// and a failure of the store is the caller's.
     pub(crate) fn live_message(
         &mut self,
         live: &mut LiveApp,
@@ -172,7 +174,14 @@ impl<S: Store> AxtNode<S> {
         if result.is_err() && owes {
             live.forget_last_ack();
         }
-        result
+        match result {
+            // The app rejected the record: it is reported, not acknowledged.
+            Err(Error::Axt { code, field, .. }) => Ok(Received {
+                replies: vec![live.report(message, code, field)?],
+                ..Received::default()
+            }),
+            result => result,
+        }
     }
 
     /// The live messages of `shared`, the app's records shared with `to`, the other app

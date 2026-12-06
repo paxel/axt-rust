@@ -175,3 +175,48 @@ fn an_app_writes_a_file_that_another_app_applies_in_its_own_transaction() {
     );
     assert!(reader.store().data.contains_key(&format!("memo/{id}")));
 }
+
+#[test]
+fn two_apps_open_a_live_connection_through_the_public_api() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use axt_protocol::{Callbacks, ConnectionEvent};
+
+    let node = |seed: u8, name: &str| {
+        Arc::new(Mutex::new(AxtNode::open(
+            AppStore::default(),
+            SigningSeed::new([seed; 32]),
+            EncryptionSeed::new([seed; 32]),
+            NodeConfig::new(manifest(name)),
+        )))
+    };
+    let callbacks = || Callbacks::<AppStore> {
+        on_record: Box::new(|_, _| Ok(())),
+        current_value: Box::new(|_, _, _| Ok(None)),
+    };
+    let (client, server) = (node(1, "Client"), node(3, "Server"));
+    let server_key = server.lock().unwrap().public_key();
+    let listener = AxtNode::listen(&server, "127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let to_server = AxtNode::connect(&client, &[address], Some(server_key), callbacks()).unwrap();
+    let to_client = listener.accept(callbacks()).unwrap();
+    let next = |connection: &axt_protocol::Connection<AppStore>| {
+        connection
+            .next_event_within(Duration::from_secs(10))
+            .unwrap()
+    };
+    assert!(matches!(next(&to_server), ConnectionEvent::Opened { key } if key == server_key));
+    assert!(matches!(next(&to_client), ConnectionEvent::Opened { .. }));
+    let ConnectionEvent::KeyUnknown { app_name, .. } = next(&to_client) else {
+        panic!("no first contact");
+    };
+    assert_eq!(app_name.as_deref(), Some("Client"));
+    to_client.accept_key().unwrap();
+    assert!(matches!(next(&to_client), ConnectionEvent::Ready));
+    assert!(matches!(next(&to_server), ConnectionEvent::Ready));
+    to_server.close();
+    assert!(matches!(next(&to_server), ConnectionEvent::Closed));
+    assert!(matches!(next(&to_client), ConnectionEvent::Closed));
+    assert!(to_client.next_event().is_none());
+}
