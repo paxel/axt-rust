@@ -21,7 +21,7 @@ use crate::records::{
     element_merge_of, record_key,
 };
 use crate::schema::Schema;
-use crate::siblings::{Device, Fault, ShownRecord};
+use crate::siblings::{Device, Fault, LayerAction, ShownRecord};
 use crate::type_description::TypeDescription;
 use crate::value::{Value, hex};
 
@@ -352,9 +352,109 @@ impl<S: Store> AxtNode<S> {
         self.device_step(|_, device, _| {
             let key = signer_of(&known, device)?;
             let (made, sent) = device
-                .layer_change(&key, id, &crate::siblings::LayerAction::Delete)
+                .layer_change(&key, id, &LayerAction::Delete)
                 .map_err(Fault::into_error)?;
             if !made {
+                return Err(Error::axt(
+                    ErrorCode::VersionInvalid,
+                    "no stamps are left for a change",
+                ));
+            }
+            Ok(((), sent))
+        })
+    }
+
+    /// The app's user goes back to what `sender` (by the name [`RecordChange::sender`]
+    /// gives it) sent for the fields `fields` of the received record `id`: the owner's
+    /// discard, which goes to the other devices of the app's own set (`spec/sync.md`,
+    /// section 21.2). A field the user did not change is passed over; with none, nothing
+    /// happens.
+    ///
+    /// # Errors
+    ///
+    /// As for [`AxtNode::undelete_received`].
+    pub fn discard_received(
+        &mut self,
+        sender: &str,
+        id: &str,
+        fields: &[&str],
+    ) -> Result<(), Error> {
+        self.owner_step(sender, id, true, |owner| {
+            let names: Vec<String> = fields
+                .iter()
+                .filter(|name| owner.contains(**name))
+                .map(|name| (*name).to_owned())
+                .collect();
+            (!names.is_empty()).then_some(LayerAction::Discard(names))
+        })
+    }
+
+    /// The app's user takes back their deletion of the received record `id` of `sender`
+    /// (by the name [`RecordChange::sender`] gives it), which goes to the other devices
+    /// of the app's own set (`spec/sync.md`, section 21.2).
+    ///
+    /// # Errors
+    ///
+    /// `RECORD_ID_INVALID` for an id that is no UUID or of a sender or a record the
+    /// library does not know, `VERSION_INVALID` when no stamps are left for a change,
+    /// `DEVICE_REJECTED` once the app's key is removed from its set (see
+    /// [`AxtNode::is_removed`]), and [`Error::Store`] when the store fails or holds no
+    /// AXT state the library can read; the transaction is then rolled back.
+    pub fn undelete_received(&mut self, sender: &str, id: &str) -> Result<(), Error> {
+        self.owner_step(sender, id, true, |_| Some(LayerAction::TakeBack))
+    }
+
+    /// The app's user keeps the received record `id` of `sender` (by the name
+    /// [`RecordChange::sender`] gives it) although its sender deleted or withdrew it,
+    /// which goes to the other devices of the app's own set (`spec/sync.md`, section
+    /// 21.2). Nothing happens for a record its sender did not delete or withdraw, or
+    /// that holds no change of the user.
+    ///
+    /// # Errors
+    ///
+    /// As for [`AxtNode::undelete_received`], without `VERSION_INVALID`.
+    pub fn keep_received(&mut self, sender: &str, id: &str) -> Result<(), Error> {
+        self.owner_step(sender, id, false, |_| Some(LayerAction::Keep))
+    }
+
+    /// The app's user gives up keeping the received record `id` of `sender` (by the
+    /// name [`RecordChange::sender`] gives it), so that its sender's deletion or
+    /// withdrawal is taken after all; this goes to the other devices of the app's own
+    /// set (`spec/sync.md`, section 21.2). Nothing happens without a keep.
+    ///
+    /// # Errors
+    ///
+    /// As for [`AxtNode::keep_received`].
+    pub fn give_up_received(&mut self, sender: &str, id: &str) -> Result<(), Error> {
+        self.owner_step(sender, id, false, |_| Some(LayerAction::GiveUp))
+    }
+
+    /// A change of the app's user to the received record `id` of `sender`: the action
+    /// that `action` gives for the fields that hold an owner's value, none for no
+    /// change. With `stamps`, a change the device cannot make is out of stamps.
+    fn owner_step(
+        &mut self,
+        sender: &str,
+        id: &str,
+        stamps: bool,
+        action: impl FnOnce(BTreeSet<String>) -> Option<LayerAction>,
+    ) -> Result<(), Error> {
+        let known = self.known_sender(sender)?;
+        self.device_step(|_, device, _| {
+            let key = signer_of(&known, device)?;
+            let Some(owner) = device.owner_fields(&key, id) else {
+                return Err(Error::axt(
+                    ErrorCode::RecordIdInvalid,
+                    format!("{id}: no record of {sender}"),
+                ));
+            };
+            let Some(action) = action(owner) else {
+                return Ok(((), Vec::new()));
+            };
+            let (made, sent) = device
+                .layer_change(&key, id, &action)
+                .map_err(Fault::into_error)?;
+            if !made && stamps {
                 return Err(Error::axt(
                     ErrorCode::VersionInvalid,
                     "no stamps are left for a change",

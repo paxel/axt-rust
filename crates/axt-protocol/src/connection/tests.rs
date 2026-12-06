@@ -1156,6 +1156,90 @@ fn a_record_of_another_app_reaches_the_other_device_of_the_set_and_the_owners_ch
 }
 
 #[test]
+fn the_owners_discard_take_back_keep_and_give_up_reach_the_other_device_of_the_set() {
+    let (a, b) = set_of_two();
+    let c = other_app();
+    let (a_got, b_got) = (Got::default(), Got::default());
+    let (to_a, _from_b) = connect_set(&a, &b, &a_got, &b_got);
+    let (c_to_a, _a_from_c) = connect_app(&a, &c, &a_got);
+    let c_name = crate::value::hex(&TestKey::named("node c").public);
+    let memo = memo();
+    c.lock()
+        .unwrap()
+        .create(ID, &memo, &memo_value("milk", "two"))
+        .unwrap();
+    c_to_a
+        .send(&[OutgoingRecord::new(ID, &memo, memo_value("milk", "two"))])
+        .unwrap();
+    assert_eq!(acknowledged(&c_to_a).2, Outcome::Applied);
+    next_change(&b_got);
+    // What B shows of the record after the next change it gets.
+    let shown = || {
+        let change = next_change(&b_got);
+        assert_eq!(
+            (change.sender.as_str(), change.id.as_str(), change.outcome),
+            (c_name.as_str(), ID, Outcome::Applied)
+        );
+        change.value
+    };
+    let (sent, mine) = (memo_value("milk", "two"), memo_value("milk", "ten"));
+    let node = || a.lock().unwrap();
+
+    // The owner changes the record on A and discards the change: B shows C's values again.
+    node().change_received(&c_name, ID, &mine).unwrap();
+    assert_eq!(shown(), Some(mine.clone()));
+    node()
+        .discard_received(&c_name, ID, &["note", "text"])
+        .unwrap();
+    assert_eq!(shown(), Some(sent.clone()));
+
+    // The owner deletes the record on A and takes it back: B shows it again.
+    node().delete_received(&c_name, ID).unwrap();
+    assert_eq!(shown(), None);
+    node().undelete_received(&c_name, ID).unwrap();
+    assert_eq!(shown(), Some(sent));
+
+    // C deletes the record the owner changed: A keeps it, so B shows the owner's values
+    // after the forwarded deletion.
+    node().change_received(&c_name, ID, &mine).unwrap();
+    assert_eq!(shown(), Some(mine.clone()));
+    c.lock().unwrap().delete(ID).unwrap();
+    c_to_a.send(&[OutgoingRecord::deleted(ID)]).unwrap();
+    acknowledged(&c_to_a);
+    assert_eq!(shown(), None);
+    assert_eq!(shown(), Some(mine.clone()));
+
+    // The owner gives up the keep on A, and B takes C's deletion; then keeps it again.
+    node().give_up_received(&c_name, ID).unwrap();
+    assert_eq!(shown(), None);
+    node().keep_received(&c_name, ID).unwrap();
+    assert_eq!(shown(), Some(mine));
+
+    // A record the library does not hold is refused.
+    let other = new_id();
+    let mut a_node = node();
+    for refused in [
+        a_node.undelete_received(&c_name, &other),
+        a_node.keep_received(&c_name, &other),
+        a_node.give_up_received(&c_name, &other),
+        a_node.discard_received(&c_name, &other, &["note"]),
+    ] {
+        assert_eq!(
+            refused.unwrap_err().code(),
+            Some(crate::ErrorCode::RecordIdInvalid)
+        );
+    }
+    drop(a_node);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(b_got.lock().unwrap().is_empty());
+
+    c_to_a.close();
+    closed(&c_to_a);
+    to_a.close();
+    closed(&to_a);
+}
+
+#[test]
 fn a_record_of_another_apps_file_reaches_the_other_device_of_the_set() {
     let (a, b) = set_of_two();
     let c = other_app();

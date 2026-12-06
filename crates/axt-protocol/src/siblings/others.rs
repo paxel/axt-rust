@@ -304,10 +304,8 @@ pub(crate) enum LayerAction {
     Set(BTreeMap<String, Vec<u8>>),
     Discard(Vec<String>),
     Delete,
-    #[cfg(feature = "conformance")]
     TakeBack,
     Keep,
-    #[cfg(feature = "conformance")]
     GiveUp,
 }
 
@@ -1363,7 +1361,6 @@ impl Device {
                     return false;
                 }
             }
-            #[cfg(feature = "conformance")]
             LayerAction::GiveUp if full.keep.is_none_or(|k| k.given_up) => return false,
             _ => {}
         }
@@ -1433,7 +1430,6 @@ impl Device {
                     stands: true,
                 });
             }
-            #[cfg(feature = "conformance")]
             LayerAction::TakeBack => {
                 removal = Some(Removal {
                     stamp: first,
@@ -1453,7 +1449,6 @@ impl Device {
                     given_up: false,
                 });
             }
-            #[cfg(feature = "conformance")]
             LayerAction::GiveUp => {
                 keep = keep.map(|k| Keep {
                     stamp: first,
@@ -1727,6 +1722,19 @@ impl Device {
     /// acknowledge to them is dropped (axtrs-29).
     pub(crate) fn drop_app_acks(&mut self) {
         self.app_acks.clear();
+    }
+
+    /// The fields of the received record `id` of the sender that has the key `signer`
+    /// that hold an owner's value (section 21.1); `None` for a record the device does not
+    /// hold.
+    pub(crate) fn owner_fields(&self, signer: &Key, id: &str) -> Option<BTreeSet<String>> {
+        let r = (self.sender_of(signer)?, uuid_key(id)?);
+        self.senders.get(&r.0)?.records.get(&r.1)?;
+        Some(
+            owner_values(self.layers.get(&r).map(|l| &l.full))
+                .into_keys()
+                .collect(),
+        )
     }
 
     /// The owner gives the received record `id` of the sender that has the key `signer`
