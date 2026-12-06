@@ -42,6 +42,8 @@ use crate::signing;
 use crate::sync;
 use crate::type_description::TypeDescription;
 use crate::value::Value;
+mod siblings;
+
 use crate::zone_rules::{self, Anchor, DateTime, Duration, TzdbZoneRules, WallClock, Zoned};
 
 /// The categories of `spec/conformance.md`, section 2.1, that the adapter answers. A category
@@ -192,6 +194,7 @@ fn operation(op: &str) -> Option<Operation> {
         "pass_version" => pass_version,
         "withdrawal_stamp" => withdrawal_stamp,
         "shown" => sync_shown,
+        "siblings" => siblings::siblings,
         _ => return None,
     })
 }

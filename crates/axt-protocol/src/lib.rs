@@ -44,6 +44,9 @@ mod sealing;
 mod shares;
 #[cfg(feature = "conformance")]
 mod shown;
+#[cfg(feature = "conformance")]
+#[expect(dead_code, reason = "the forwards of other apps use the rest")]
+mod siblings;
 mod signing;
 mod sync;
 mod time_values;

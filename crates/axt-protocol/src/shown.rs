@@ -13,7 +13,7 @@ use crate::value::Value;
 
 /// The keep of an owner's layer (section 21.1): the owner keeps the record against a
 /// deletion by its sender whose version is not above `version`, or gave that up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Keep {
     pub(crate) stamp: i64,
     pub(crate) device: Key,
@@ -183,7 +183,7 @@ fn long(bytes: &[u8]) -> Option<(i64, &[u8])> {
 
 /// The keys and the items' bytes of the elements of `value`, a list merged per element
 /// of `field` of `writer`, cut out of it in their order (section 25.6).
-fn split_value(
+pub(crate) fn split_value(
     writer: &Schema,
     field: &str,
     key: ElementKey,
@@ -212,7 +212,7 @@ fn split_value(
 }
 
 /// The value of an array with the items' bytes, in one block.
-fn list_bytes(items: &[Vec<u8>]) -> Vec<u8> {
+pub(crate) fn list_bytes(items: &[Vec<u8>]) -> Vec<u8> {
     if items.is_empty() {
         return vec![0];
     }
@@ -233,7 +233,7 @@ fn list_bytes(items: &[Vec<u8>]) -> Vec<u8> {
 }
 
 /// The key texts of an order part.
-fn order_of(bytes: &[u8]) -> Vec<String> {
+pub(crate) fn order_of(bytes: &[u8]) -> Vec<String> {
     let order = Schema::parse(r#"{"type":"array","items":"string"}"#)
         .ok()
         .and_then(|s| s.decode_datum(bytes).ok());

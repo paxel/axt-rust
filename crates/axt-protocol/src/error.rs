@@ -55,13 +55,16 @@ pub enum ErrorCode {
     OfferInvalid,
     /// `NOT_ACCEPTED`: a record of a type the receiver did not accept.
     NotAccepted,
+    /// `RECORD_UNKNOWN`: a `CHANGE` that does not hold the whole record, for a record the
+    /// receiver does not have or holds only its removal.
+    RecordUnknown,
     /// `PROPOSALS_NOT_TAKEN`: a `PROPOSAL` for a record whose sender takes none from the proposer.
     ProposalsNotTaken,
 }
 
 impl ErrorCode {
     /// Every code, in the order of the specification.
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::TooLarge,
         Self::FormatUnsupported,
         Self::InvalidMessage,
@@ -86,6 +89,7 @@ impl ErrorCode {
         Self::QrVersionUnsupported,
         Self::OfferInvalid,
         Self::NotAccepted,
+        Self::RecordUnknown,
         Self::ProposalsNotTaken,
     ];
 
@@ -117,6 +121,7 @@ impl ErrorCode {
             Self::QrVersionUnsupported => "QR_VERSION_UNSUPPORTED",
             Self::OfferInvalid => "OFFER_INVALID",
             Self::NotAccepted => "NOT_ACCEPTED",
+            Self::RecordUnknown => "RECORD_UNKNOWN",
             Self::ProposalsNotTaken => "PROPOSALS_NOT_TAKEN",
         }
     }
@@ -222,9 +227,9 @@ mod tests {
     #[test]
     fn the_codes_are_those_of_the_specification() {
         let names: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();
-        assert_eq!(names.len(), 25);
+        assert_eq!(names.len(), 26);
         assert_eq!(names[0], "TOO_LARGE");
-        assert_eq!(names[24], "PROPOSALS_NOT_TAKEN");
+        assert_eq!(names[25], "PROPOSALS_NOT_TAKEN");
     }
 
     #[test]

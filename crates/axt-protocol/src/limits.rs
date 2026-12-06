@@ -72,6 +72,22 @@ pub(crate) const PROTOCOL_ACK_RECORDS: usize = 4096;
 /// up to which an `ERROR` carries `record`.
 #[cfg(feature = "conformance")]
 pub(crate) const PROTOCOL_ERROR_RECORD_ID: usize = 64;
+/// `sync.change_fields`: the most entries of `fields` in one `CHANGE`.
+#[cfg(feature = "conformance")]
+pub(crate) const SYNC_CHANGE_FIELDS: usize = 4096;
+/// `sync.change_field_name`: the most bytes of the name of a field state in a `CHANGE`.
+#[cfg(feature = "conformance")]
+pub(crate) const SYNC_CHANGE_FIELD_NAME: usize = 512;
+/// `sync.change_type`: the most bytes of the full name of the type in a `CHANGE`.
+#[cfg(feature = "conformance")]
+pub(crate) const SYNC_CHANGE_TYPE: usize = 512;
+/// `transports.holding`: how long a relay holds a message, in seconds, after which a
+/// sender sends a message without an outcome again.
+#[cfg(feature = "conformance")]
+pub(crate) const TRANSPORTS_HOLDING: i64 = 1_209_600;
+/// `transports.longest_holding`: the longest holding time of a relay, in seconds.
+#[cfg(feature = "conformance")]
+pub(crate) const TRANSPORTS_LONGEST_HOLDING: i64 = 1_296_000;
 /// `shares.proposal_fields`: the most entries of `fields` in one `PROPOSAL`.
 #[cfg(feature = "conformance")]
 pub(crate) const SHARES_PROPOSAL_FIELDS: usize = 4096;
@@ -207,8 +223,16 @@ mod tests {
             ("shares.open_value_bytes", SHARES_OPEN_VALUE_BYTES),
             ("shares.open_per_record", SHARES_OPEN_PER_RECORD),
             ("shares.open", SHARES_OPEN),
+            ("sync.change_fields", SYNC_CHANGE_FIELDS),
+            ("sync.change_field_name", SYNC_CHANGE_FIELD_NAME),
+            ("sync.change_type", SYNC_CHANGE_TYPE),
         ] {
             assert_eq!(limit(name), value as u64, "{name}");
         }
+        assert_eq!(limit("transports.holding"), TRANSPORTS_HOLDING as u64);
+        assert_eq!(
+            limit("transports.longest_holding"),
+            TRANSPORTS_LONGEST_HOLDING as u64
+        );
     }
 }
