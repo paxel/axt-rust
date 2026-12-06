@@ -535,8 +535,9 @@ impl<S: Store> AxtNode<S> {
     /// # Errors
     ///
     /// `RECORD_ID_INVALID` for an id that is no UUID, `VALUE_INVALID` for a value that is
-    /// no datum of its type, `MANIFEST_INVALID` for a manifest content that is no
-    /// `axt.Manifest`, `VERSION_INVALID` when no state stamp is left, and
+    /// no datum of its type or, for a record whose changes the library stamped, another
+    /// kind or value than its state holds, `MANIFEST_INVALID` for a manifest content that
+    /// is no `axt.Manifest`, `VERSION_INVALID` when no state stamp is left, and
     /// [`Error::Store`] when the store fails, holds no AXT state the library can read, or
     /// the system gives no random bytes; the transaction is then rolled back.
     pub fn write_file(
@@ -1407,6 +1408,39 @@ fn axt_body(name: &str, value: &Value, code: ErrorCode) -> Result<Vec<u8>, Error
         .map_err(|e| Error::axt(code, e))
 }
 
+/// `VALUE_INVALID` when the app passes for the stamped record `id`, whose state is
+/// `held`, another kind or another value than that state holds: the record goes out
+/// under its state stamp, which names that state (`spec/sync.md`, section 5.1).
+fn differs_from_state<S: Store>(
+    store: &S,
+    id: &str,
+    held: &OwnState,
+    record: Option<&(&TypeDescription, Value)>,
+) -> Result<(), Error> {
+    let mismatch = |why: &str| {
+        Error::axt(
+            ErrorCode::ValueInvalid,
+            format!("{id}: {why} than the library holds for the record"),
+        )
+    };
+    match (record, held.state.deleted()) {
+        (None, true) => Ok(()),
+        (None, false) => Err(mismatch("a deletion of a record that is there, other")),
+        (Some(_), true) => Err(mismatch("a value of a deleted record, other")),
+        (Some((type_description, value)), false) => {
+            if type_description.name() != held.type_name {
+                return Err(mismatch("another type"));
+            }
+            let values = field_values(type_description.schema(), value)?;
+            if changed_values(store, type_description, &held.state, values)?.is_empty() {
+                Ok(())
+            } else {
+                Err(mismatch("another value"))
+            }
+        }
+    }
+}
+
 /// Writes the file of [`AxtNode::write_file`] in the transaction on `store`.
 fn write_file<S: Store>(
     store: &mut S,
@@ -1471,6 +1505,9 @@ fn write_file<S: Store>(
         // A record whose changes the library stamped has its state stamp as its version
         // (sync.md, section 5.1); any other the version of its content.
         let mut held = load_own_state(store, &id)?;
+        if let Some(held) = &held {
+            differs_from_state(store, &record.id, held, record.record.as_ref())?;
+        }
         let mut version = match &held {
             Some(held) => held.state.state_stamp.ok_or_else(|| {
                 Error::axt(ErrorCode::VersionInvalid, "the record has no state stamp")
@@ -3104,6 +3141,46 @@ pub(crate) mod tests {
         node.delete(&id).unwrap();
         let third = own_state(&node, &id).state.state_stamp.unwrap();
         assert_eq!(sent(&mut node, OutgoingRecord::deleted(&id)), third);
+    }
+
+    #[test]
+    fn a_stamped_record_is_not_sent_with_another_value_or_kind() {
+        let memo = memo();
+        let mut node = open("node a", manifest("S", &[]), vec![]);
+        let id = new_record_id().unwrap();
+        let code = |node: &mut AxtNode<MemoryStore>, record: OutgoingRecord<'_>| {
+            node.write_file(&[record], None, false)
+                .err()
+                .and_then(|e| e.code())
+        };
+        node.create(&id, &memo, &memo_value("one", "")).unwrap();
+        assert_eq!(
+            code(
+                &mut node,
+                OutgoingRecord::new(&id, &memo, memo_value("two", ""))
+            ),
+            Some(ErrorCode::ValueInvalid)
+        );
+        assert_eq!(
+            code(&mut node, OutgoingRecord::deleted(&id)),
+            Some(ErrorCode::ValueInvalid)
+        );
+        assert_eq!(
+            code(
+                &mut node,
+                OutgoingRecord::new(&id, &memo, memo_value("one", ""))
+            ),
+            None
+        );
+        node.delete(&id).unwrap();
+        assert_eq!(
+            code(
+                &mut node,
+                OutgoingRecord::new(&id, &memo, memo_value("one", ""))
+            ),
+            Some(ErrorCode::ValueInvalid)
+        );
+        assert_eq!(code(&mut node, OutgoingRecord::deleted(&id)), None);
     }
 
     #[test]
