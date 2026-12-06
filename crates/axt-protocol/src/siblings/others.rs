@@ -1739,9 +1739,9 @@ impl Device {
 
     /// The owner gives the received record `id` of the sender that has the key `signer`
     /// the value `value`, of the writer schema of the sender's layer: the fields whose
-    /// values differ from the sender's become the owner's values (section 21.2). A list
-    /// merged per element is left as it is. Whether the device made a change, and what
-    /// it sends.
+    /// values differ from the sender's become the owner's values (section 21.2); of a list
+    /// merged per element, the order part and the element parts that differ from the
+    /// sender's (section 25.7). Whether the device made a change, and what it sends.
     pub(crate) fn owner_set(
         &mut self,
         signer: &Key,
@@ -1774,9 +1774,6 @@ impl Device {
         let lists = element_lists_of(&writer);
         let mut changed = BTreeMap::new();
         for name in writer.field_names() {
-            if lists.contains_key(&name) {
-                continue;
-            }
             let (Some(field), Some(schema)) = (value.field(&name), writer.field_schema(&name))
             else {
                 continue;
@@ -1785,7 +1782,10 @@ impl Device {
                 .encode_datum(field)
                 .map_err(|e| reject(ErrorCode::ValueInvalid, &format!("{name}: {e}")))?;
             let theirs = rec.values.iter().find(|(n, _)| *n == name).map(|(_, v)| v);
-            if theirs != Some(&bytes) {
+            if let Some(key) = lists.get(&name) {
+                let theirs = theirs.map(Vec::as_slice);
+                changed.extend(parts::list_change(&writer, &name, *key, theirs, &bytes)?);
+            } else if theirs != Some(&bytes) {
                 changed.insert(name, bytes);
             }
         }

@@ -1062,6 +1062,16 @@ fn connect_app(
     c: &Node,
     a_got: &Got,
 ) -> (Connection<MemoryStore>, Connection<MemoryStore>) {
+    connect_app_offering(a, c, a_got, &memo())
+}
+
+/// As [`connect_app`], with c's offer of the type `offered`.
+fn connect_app_offering(
+    a: &Node,
+    c: &Node,
+    a_got: &Got,
+    offered: &TypeDescription,
+) -> (Connection<MemoryStore>, Connection<MemoryStore>) {
     let listener = AxtNode::listen_with(a, "127.0.0.1:0", false, FAST).unwrap();
     let address = listener.local_addr().unwrap();
     let a_key = TestKey::named("node a").public;
@@ -1073,7 +1083,14 @@ fn connect_app(
     });
     from_c.accept_key().unwrap();
     wait_for(&to_a, |e| matches!(e, ConnectionEvent::Ready).then_some(()));
-    memos_accepted(&to_a, &from_c);
+    let offer_id = to_a.offer(&[(offered, 0)]).unwrap();
+    wait_for(&from_c, |e| {
+        matches!(e, ConnectionEvent::OfferWaiting { .. }).then_some(())
+    });
+    from_c.answer_offer(&offer_id, &[offered.name()]).unwrap();
+    wait_for(&to_a, |e| {
+        matches!(e, ConnectionEvent::Answered { .. }).then_some(())
+    });
     (to_a, from_c)
 }
 
@@ -1232,6 +1249,90 @@ fn the_owners_discard_take_back_keep_and_give_up_reach_the_other_device_of_the_s
     drop(a_node);
     std::thread::sleep(Duration::from_millis(300));
     assert!(b_got.lock().unwrap().is_empty());
+
+    c_to_a.close();
+    closed(&c_to_a);
+    to_a.close();
+    closed(&to_a);
+}
+
+#[test]
+fn the_owners_change_of_one_element_and_the_senders_change_of_another_both_reach_the_sibling() {
+    use crate::device_sets::fixtures::device_add;
+    let chain = device_add(&TestKey::named("node a"), &TestKey::named("node b"));
+    let card = card();
+    let device = |name: &str| {
+        let mut node = open(
+            name,
+            manifest("Notes", &["org.example.Card"]),
+            vec![card.clone()],
+        );
+        node.live_chain(&chain).unwrap();
+        Arc::new(Mutex::new(node))
+    };
+    let (a, b) = (device("node a"), device("node b"));
+    let c: Node = Arc::new(Mutex::new(open(
+        "node c",
+        manifest("Sender", &["org.example.Card"]),
+        vec![card.clone()],
+    )));
+    let (a_got, b_got) = (Got::default(), Got::default());
+    let (to_a, _from_b) = connect_set(&a, &b, &a_got, &b_got);
+    let (c_to_a, _a_from_c) = connect_app_offering(&a, &c, &a_got, &card);
+    let c_name = crate::value::hex(&TestKey::named("node c").public);
+    // A card of two extensions of types no app knows, each kept as its bytes.
+    let value = |ant: u8, bee: u8| {
+        let data = |k: u8| [vec![0xc3, 0x01], vec![9; 8], vec![k]].concat();
+        card_value(
+            "tom",
+            vec![
+                ("org.example.Ant", data(ant)),
+                ("org.example.Bee", data(bee)),
+            ],
+        )
+    };
+    let shown = || {
+        let change = next_change(&b_got);
+        assert_eq!(
+            (change.sender.as_str(), change.id.as_str()),
+            (c_name.as_str(), ID)
+        );
+        change.value
+    };
+
+    // C sends the card to A, and B gets it.
+    c.lock().unwrap().create(ID, &card, &value(0, 0)).unwrap();
+    c_to_a
+        .send(&[OutgoingRecord::new(ID, &card, value(0, 0)).with_links()])
+        .unwrap();
+    assert_eq!(acknowledged(&c_to_a).2, Outcome::Applied);
+    assert_eq!(shown(), Some(value(0, 0)));
+
+    // The owner changes one extension on A, and B shows it.
+    a.lock()
+        .unwrap()
+        .change_received(&c_name, ID, &value(4, 0))
+        .unwrap();
+    assert_eq!(shown(), Some(value(4, 0)));
+
+    // C changes the other extension, and A forwards it to B: B's device shows both
+    // changes, not the owner's whole list.
+    c.lock().unwrap().change(ID, &value(0, 6)).unwrap();
+    c_to_a
+        .send(&[OutgoingRecord::new(ID, &card, value(0, 6)).with_links()])
+        .unwrap();
+    acknowledged(&c_to_a);
+    // The app gets the forwarded record from the node's own path (it holds no value).
+    assert_eq!(shown(), Some(value(0, 6)));
+    let c_key = TestKey::named("node c").public;
+    let on_device = b
+        .lock()
+        .unwrap()
+        .device_step(|_, device, _| Ok((device.shown_received(&c_key, ID), Vec::new())))
+        .unwrap()
+        .and_then(|shown| shown.value)
+        .map(|(_, value)| value);
+    assert_eq!(on_device, Some(value(4, 6)));
 
     c_to_a.close();
     closed(&c_to_a);

@@ -316,8 +316,9 @@ impl<S: Store> AxtNode<S> {
     /// fields whose value differs from the sender's become the owner's values of the
     /// record, which go to the other devices of the app's own set (`spec/sync.md`,
     /// section 21). A value that changes no field changes nothing. The fields are those of
-    /// the writer schema of the sender's last `DATA`; a list merged per element stays as
-    /// the sender sent it.
+    /// the writer schema of the sender's last `DATA`; a list merged per element goes as
+    /// its parts, the order and the elements that differ from the sender's (section 25.7),
+    /// so that the sender's later changes of other elements still show.
     ///
     /// # Errors
     ///

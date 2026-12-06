@@ -169,6 +169,54 @@ pub(super) fn order_value(order: &[String]) -> Vec<u8> {
         .unwrap_or_else(|| vec![0])
 }
 
+/// The parts of the owner's change of the list merged per element `name` of `writer`
+/// from the sender's value `theirs` to `mine` (sections 21.2 and 25.7): the element parts
+/// that `mine` adds or changes, the removal mark of each element of `theirs` that `mine`
+/// lacks, and the order part; none where the two are the same. `VALUE_INVALID` for an
+/// element whose key or content breaks the rules of its type (section 25.5).
+pub(super) fn list_change(
+    writer: &Schema,
+    name: &str,
+    key: ElementKey,
+    theirs: Option<&[u8]>,
+    mine: &[u8],
+) -> Result<BTreeMap<String, Vec<u8>>, Reject> {
+    let mut out = BTreeMap::new();
+    if theirs == Some(mine) {
+        return Ok(out);
+    }
+    let invalid = |why: &str| Reject::new(ErrorCode::ValueInvalid, format!("{name}: {why}"));
+    let mine =
+        split_value(writer, name, key, mine).ok_or_else(|| invalid("no list of its type"))?;
+    let theirs: BTreeMap<String, Vec<u8>> = theirs
+        .and_then(|t| split_value(writer, name, key, t))
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    for (element, item) in &mine {
+        if theirs.get(element) == Some(item) {
+            continue;
+        }
+        let part_name = format!("{name}/{element}");
+        let mut part = vec![2];
+        part.extend(item);
+        let kind = part_kind(writer, &part_name)
+            .ok_or_else(|| invalid("an element without a valid key"))?;
+        if let Some(value) = decode_part(&kind, &part_name, &part)? {
+            check_part(&kind, &part_name, &value)?;
+        }
+        out.insert(part_name, part);
+    }
+    for element in theirs.keys() {
+        if mine.iter().all(|(k, _)| k != element) {
+            out.insert(format!("{name}/{element}"), vec![0]);
+        }
+    }
+    let order: Vec<String> = mine.into_iter().map(|(k, _)| k).collect();
+    out.insert(name.to_owned(), order_value(&order));
+    Ok(out)
+}
+
 /// The bytes of each top-level field of the body of a `DATA` written with `writer`, in
 /// the order of its fields; `UNDECODABLE` or `VALUE_INVALID` for a body that fails the
 /// steps 8 and 9 of `spec/protocol.md`, section 6.2.
