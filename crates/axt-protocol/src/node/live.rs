@@ -22,8 +22,18 @@ use crate::value::hex;
 impl<S: Store> AxtNode<S> {
     /// The `HELLO` frame of the app in `role`, for the server certificate of SHA-256
     /// `certificate_sha256`.
-    pub(crate) fn hello(&self, role: Role, certificate_sha256: &[u8; 32]) -> Vec<u8> {
-        hello_frame(&self.signing_seed, role, certificate_sha256)
+    ///
+    /// # Errors
+    ///
+    /// `NOT_ACCEPTED` once the app's key is removed from its set, which signs no `HELLO`;
+    /// [`Error::Store`] when the store fails.
+    pub(crate) fn hello(
+        &self,
+        role: Role,
+        certificate_sha256: &[u8; 32],
+    ) -> Result<Vec<u8>, Error> {
+        self.not_removed()?;
+        Ok(hello_frame(&self.signing_seed, role, certificate_sha256))
     }
 
     /// The app in a live connection with `peer`: its own `MANIFEST` with the revision of
@@ -72,11 +82,16 @@ impl<S: Store> AxtNode<S> {
     /// senders of the store (`spec/keys.md`, section 5.5).
     pub(crate) fn live_chain(&mut self, message: &[u8]) -> Result<(), Error> {
         let public_key = self.public_key;
-        self.store.transaction(|store| {
+        let own = self.store.transaction(|store| {
             let mut receiver = load_receiver(store)?;
-            receive_chain_with_own_set(store, &mut receiver, &public_key, &[message.to_vec()])?;
-            save_senders(store, &receiver)
-        })
+            let own =
+                receive_chain_with_own_set(store, &mut receiver, &public_key, &[message.to_vec()])?;
+            save_senders(store, &receiver)?;
+            Ok(own)
+        })?;
+        // A removal of the app's own key (`spec/keys.md`, section 5.3).
+        self.removed |= own.removed.contains(&public_key);
+        Ok(())
     }
 
     /// Whether `key` is a key of the app's own set, current or removed: its own key or
@@ -193,13 +208,15 @@ impl<S: Store> AxtNode<S> {
     ///
     /// `NOT_ACCEPTED` for a record of a type without an accepted offer, or a deletion
     /// without one of its type, or of any type for a record whose type the library does
-    /// not hold; and the errors of [`AxtNode::write_file`].
+    /// not hold, and once the app's key is removed from its set; and the errors of
+    /// [`AxtNode::write_file`].
     pub(crate) fn live_records(
         &mut self,
         shared: &[OutgoingRecord<'_>],
         to: &Key,
         accepted: &dyn Fn(Option<&str>) -> bool,
     ) -> Result<Vec<Vec<u8>>, Error> {
+        self.not_removed()?;
         let Self {
             store,
             signing_seed,

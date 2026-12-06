@@ -152,6 +152,14 @@ fn record_change(
     })
 }
 
+/// The error of a call that would sign once the app's key is removed from its set.
+fn removed() -> Error {
+    Error::axt(
+        ErrorCode::NotAccepted,
+        "this device was removed from its set: it signs nothing more",
+    )
+}
+
 /// The id of the record of the set that a `CHANGE` without an `origin` carries.
 fn change_of_record(m: &[u8]) -> Option<String> {
     let envelope = envelope::decode_message(m).ok()?;
@@ -168,6 +176,43 @@ fn change_of_record(m: &[u8]) -> Option<String> {
 }
 
 impl<S: Store> AxtNode<S> {
+    /// Whether another device of the app's set removed the app's key
+    /// (`spec/keys.md`, section 5.3). A removed node signs nothing more: every call that
+    /// would sign fails with `NOT_ACCEPTED`, [`AxtNode::listen`] and [`AxtNode::connect`]
+    /// open no connection, and its live connections end with
+    /// [`crate::ConnectionEvent::Removed`]. The library's state and the app's data stay.
+    /// To come back, the app opens the node with a new signing seed and joins the set
+    /// again.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Store`] when the store fails or holds no AXT state the library can read.
+    pub fn is_removed(&self) -> Result<bool, Error> {
+        Ok(self.removed
+            || load_own_set(&self.store, &self.public_key)?
+                .removed
+                .contains(&self.public_key))
+    }
+
+    /// `NOT_ACCEPTED` once the app's key is removed from its set: it signs no further
+    /// message (`spec/keys.md`, section 5.3).
+    ///
+    /// # Errors
+    ///
+    /// `NOT_ACCEPTED` as above; [`Error::Store`] when the store fails.
+    pub(crate) fn not_removed(&self) -> Result<(), Error> {
+        if self.is_removed()? {
+            return Err(removed());
+        }
+        Ok(())
+    }
+
+    /// Whether the node has seen the removal of the app's key, without asking the store:
+    /// for the live connections, which end on it.
+    pub(crate) fn removed_seen(&self) -> bool {
+        self.removed
+    }
+
     /// Runs `step` on the device of the app's own set in one transaction of the store:
     /// the device as the store holds it, following the own set, what the step changes
     /// written back, and the messages it gives sent to the connected devices of the set
@@ -192,6 +237,9 @@ impl<S: Store> AxtNode<S> {
         let public_key = self.public_key;
         let (value, sent, passed, channels) = self.store.transaction(|store| {
             let own = load_own_set(store, &public_key)?;
+            if own.removed.contains(&public_key) {
+                return Err(removed());
+            }
             let (mut device, snapshot) = Device::load(store, Transient::live(seed, now, channels))?;
             device.follow_set(&own.current, &own.removed, &open);
             let (value, sent) = step(store, &mut device, readers)?;

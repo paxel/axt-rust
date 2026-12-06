@@ -161,6 +161,11 @@ pub enum ConnectionEvent {
         /// Why.
         code: ErrorCode,
     },
+    /// Another device of the app's set removed the app's key (`spec/keys.md`, section
+    /// 5.3): the app signs nothing more, and the connection closes without a further
+    /// message; [`AxtNode::is_removed`] tells it from now on. Every live connection of the
+    /// node reports it.
+    Removed,
     /// The connection has ended; no event follows.
     Closed,
 }
@@ -247,9 +252,13 @@ impl<S: Store + Send + 'static> Listener<S> {
     ///
     /// # Errors
     ///
-    /// When no TCP connection can be taken.
+    /// When no TCP connection can be taken; an error of the kind `Other` holding
+    /// `NOT_ACCEPTED` once the app's key is removed from its set (see
+    /// [`AxtNode::is_removed`]), whose client is closed.
     pub fn accept(&self, callbacks: Callbacks<S>) -> io::Result<Connection<S>> {
         let (tcp, _) = self.tcp.accept()?;
+        // A removed device accepts no connection; dropping `tcp` closes it.
+        lock(&self.node).not_removed().map_err(io::Error::other)?;
         let start = Start::Server {
             tcp,
             config: Arc::clone(&self.tls),
@@ -282,7 +291,8 @@ impl<S: Store + Send + 'static> AxtNode<S> {
     /// `InvalidInput` for an address that is no single address of the device, such as
     /// `0.0.0.0`, which the code cannot show; an error of the kind `Other` holding
     /// `NOT_ACCEPTED` while a `DEVICE_JOIN` of the app's key is not completed (see
-    /// [`AxtNode::connect`]).
+    /// [`AxtNode::connect`]) and once the app's key is removed from its set (see
+    /// [`AxtNode::is_removed`]).
     pub fn listen(
         node: &Arc<Mutex<Self>>,
         address: impl ToSocketAddrs,
@@ -298,7 +308,12 @@ impl<S: Store + Send + 'static> AxtNode<S> {
         join: bool,
         timing: Timing,
     ) -> io::Result<Listener<S>> {
-        lock(node).unfinished_join(None).map_err(io::Error::other)?;
+        {
+            let node = lock(node);
+            node.not_removed()
+                .and_then(|()| node.unfinished_join(None))
+                .map_err(io::Error::other)?;
+        }
         let (tls, certificate) = tls::server_config()?;
         let mut listener = Listener {
             node: Arc::clone(node),
@@ -363,7 +378,8 @@ impl<S: Store + Send + 'static> AxtNode<S> {
     ///
     /// `InvalidInput` for a code without `local`; an error of the kind `Other` holding
     /// `NOT_ACCEPTED` for a join code while the app is not joining, and while a
-    /// `DEVICE_JOIN` of the app's key to another member than the code's is not completed;
+    /// `DEVICE_JOIN` of the app's key to another member than the code's is not completed,
+    /// and once the app's key is removed from its set (see [`AxtNode::is_removed`]);
     /// when the TLS configuration cannot be made.
     pub fn connect(
         node: &Arc<Mutex<Self>>,
@@ -388,12 +404,15 @@ impl<S: Store + Send + 'static> AxtNode<S> {
         })?;
         {
             let node = lock(node);
-            if code.join {
-                node.may_join(&code.signing_key)
-            } else {
-                node.unfinished_join(None)
-            }
-            .map_err(io::Error::other)?;
+            node.not_removed()
+                .and_then(|()| {
+                    if code.join {
+                        node.may_join(&code.signing_key)
+                    } else {
+                        node.unfinished_join(None)
+                    }
+                })
+                .map_err(io::Error::other)?;
         }
         let start = Start::Client {
             addresses: local
@@ -709,6 +728,9 @@ enum End {
     Close,
     /// The other end closed it, or the network failed: nothing more is sent.
     Gone,
+    /// The app's key was removed from its set: nothing more is signed or sent, the
+    /// messages waiting to go included.
+    Removed,
 }
 
 /// The TCP connection and its TLS.
@@ -818,6 +840,11 @@ impl<S: Store> Runner<S> {
     fn event(&self, event: ConnectionEvent) {
         // The app may have dropped the connection; the event is then for no one.
         let _ = self.events.send(event);
+    }
+
+    /// Whether the node has seen the removal of the app's key.
+    fn removed(&self) -> bool {
+        lock(&self.node).removed_seen()
     }
 
     /// Runs the connection from its start to its end.
@@ -947,6 +974,10 @@ impl<S: Store> Runner<S> {
             },
         };
         let hello = lock(&self.node).hello(role, &certificate);
+        let hello = match hello {
+            Ok(hello) => hello,
+            Err(e) => return Err(failed(link, &e.to_string())),
+        };
         link.frame(&hello)?;
         let mut session = Session::new(role, certificate, expected);
         let mut plain = early;
@@ -974,6 +1005,11 @@ impl<S: Store> Runner<S> {
 
     /// Serves an open connection until it ends.
     fn serve(&mut self, mut link: Link, peer: Key, mut session: Session, early: Vec<local::Event>) {
+        if self.removed() {
+            self.event(ConnectionEvent::Removed);
+            link.close();
+            return;
+        }
         let begun = if self.join.is_some() {
             self.open_join(peer)
         } else {
@@ -1003,9 +1039,14 @@ impl<S: Store> Runner<S> {
             while let Some(event) = pending.pop_front() {
                 last_received = Instant::now();
                 ending = self.on_frame(event);
-                if ending.is_some() {
+                if ending.is_some() || self.removed() {
                     break;
                 }
+            }
+            // A removal of the app's key, in this connection or elsewhere, ends it before
+            // anything more is signed (spec/keys.md, section 5.3).
+            if self.removed() {
+                break End::Removed;
             }
             if let Some(end) = ending {
                 break end;
@@ -1015,6 +1056,9 @@ impl<S: Store> Runner<S> {
             }
             self.replay_held();
             self.after_messages();
+            if self.removed() {
+                break End::Removed;
+            }
             // What this end sends.
             let (mut outgoing, close) = {
                 let mut inner = lock(&self.inner);
@@ -1083,6 +1127,15 @@ impl<S: Store> Runner<S> {
                 link.close();
             }
             End::Gone => link.close(),
+            End::Removed => {
+                {
+                    let mut inner = lock(&self.inner);
+                    inner.live = None;
+                    inner.outgoing.clear();
+                }
+                self.event(ConnectionEvent::Removed);
+                link.close();
+            }
         }
         if let Some((number, _)) = &self.sibling {
             lock(&self.node).close_sibling(&peer, *number);

@@ -307,6 +307,9 @@ pub struct AxtNode<S: Store> {
     clock: Clock,
     /// The channels to the devices of the app's own set with a live connection now.
     set: SetLinks,
+    /// Whether the app's key is a removed key of its set as far as the node has seen:
+    /// its live connections end on it (`spec/keys.md`, section 5.3).
+    removed: bool,
 }
 
 impl<S: Store> AxtNode<S> {
@@ -323,6 +326,9 @@ impl<S: Store> AxtNode<S> {
         config: NodeConfig,
     ) -> Self {
         let public_key = public_key_of(&signing_seed);
+        // A store that cannot tell now is asked again before anything is signed.
+        let removed =
+            load_own_set(&store, &public_key).is_ok_and(|own| own.removed.contains(&public_key));
         Self {
             store,
             signing_seed,
@@ -337,6 +343,7 @@ impl<S: Store> AxtNode<S> {
             policy: config.policy,
             clock: config.clock,
             set: SetLinks::default(),
+            removed,
         }
     }
 
@@ -427,7 +434,7 @@ impl<S: Store> AxtNode<S> {
             policy,
             ..
         } = self;
-        store.transaction(|store| {
+        let result = store.transaction(|store| {
             let file = &preview.file;
             let mut receiver = load_receiver(store)?;
             let own = receive_chain_with_own_set(store, &mut receiver, public_key, &file.chain)?;
@@ -564,7 +571,10 @@ impl<S: Store> AxtNode<S> {
                 accepted: true,
                 records: results.into_iter().map(|read| read.result).collect(),
             })
-        })
+        })?;
+        // The file's chain may remove the app's key (`spec/keys.md`, section 5.3).
+        self.removed = self.is_removed()?;
+        Ok(result)
     }
 
     /// Writes an AXT file of `shared`, the app's records shared with `receiver` now, the
@@ -587,7 +597,8 @@ impl<S: Store> AxtNode<S> {
     /// kind or value than its state holds, `MANIFEST_INVALID` for a manifest content that
     /// is no `axt.Manifest`, `VERSION_INVALID` when no state stamp is left,
     /// `NOT_ACCEPTED` while a `DEVICE_JOIN` of the app's key is not completed (see
-    /// [`AxtNode::connect`]), and [`Error::Store`] when the store fails, holds no
+    /// [`AxtNode::connect`]) and once the app's key is removed from its set (see
+    /// [`AxtNode::is_removed`]), and [`Error::Store`] when the store fails, holds no
     /// AXT state the library can read, or the system gives no random bytes; the
     /// transaction is then rolled back.
     pub fn write_file(
@@ -596,6 +607,7 @@ impl<S: Store> AxtNode<S> {
         receiver: Option<&[u8; 32]>,
         own_user: bool,
     ) -> Result<Vec<u8>, Error> {
+        self.not_removed()?;
         self.unfinished_join(None)?;
         let Self {
             store,
@@ -642,9 +654,11 @@ impl<S: Store> AxtNode<S> {
     ///
     /// `RECORD_ID_INVALID` for an id that is no UUID or of a record the library holds
     /// already, `VALUE_INVALID` for a value that is no datum of its type,
-    /// `VERSION_INVALID` when no stamps are left for a change (section 2.3), and
-    /// [`Error::Store`] when the store fails, holds no AXT state the library can read, or
-    /// the system gives no random bytes; the transaction is then rolled back.
+    /// `VERSION_INVALID` when no stamps are left for a change (section 2.3),
+    /// `NOT_ACCEPTED` once the app's key is removed from its set (see
+    /// [`AxtNode::is_removed`]), and [`Error::Store`] when the store fails, holds no AXT
+    /// state the library can read, or the system gives no random bytes; the transaction
+    /// is then rolled back.
     pub fn create(
         &mut self,
         id: &str,
@@ -679,8 +693,8 @@ impl<S: Store> AxtNode<S> {
     ///
     /// `RECORD_ID_INVALID` for an id that is no UUID, of no record the library holds, or
     /// of a deleted record, `VALUE_INVALID` for a value that is no datum of its type,
-    /// `VERSION_INVALID` when no stamps are left for a change, and [`Error::Store`] as
-    /// for [`AxtNode::create`].
+    /// `VERSION_INVALID` when no stamps are left for a change, and `NOT_ACCEPTED` and
+    /// [`Error::Store`] as for [`AxtNode::create`].
     pub fn change(&mut self, id: &str, new_value: &Value) -> Result<(), Error> {
         let key = checked_record_key(id)?;
         self.device_step(|store, device, readers| {
@@ -719,7 +733,7 @@ impl<S: Store> AxtNode<S> {
     ///
     /// `RECORD_ID_INVALID` for an id that is no UUID, of no record the library holds, or
     /// of a deleted record, `VERSION_INVALID` when no stamps are left for a change, and
-    /// [`Error::Store`] as for [`AxtNode::create`].
+    /// `NOT_ACCEPTED` and [`Error::Store`] as for [`AxtNode::create`].
     pub fn delete(&mut self, id: &str) -> Result<(), Error> {
         self.remove(id, Action::Delete)
     }
@@ -731,7 +745,7 @@ impl<S: Store> AxtNode<S> {
     ///
     /// `RECORD_ID_INVALID` for an id that is no UUID, of no record the library holds, or
     /// of a record that is there, `VERSION_INVALID` when no stamps are left for a change,
-    /// and [`Error::Store`] as for [`AxtNode::create`].
+    /// and `NOT_ACCEPTED` and [`Error::Store`] as for [`AxtNode::create`].
     pub fn undelete(&mut self, id: &str) -> Result<(), Error> {
         self.remove(id, Action::TakeBack)
     }

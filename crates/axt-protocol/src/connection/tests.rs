@@ -767,3 +767,80 @@ fn a_join_code_leads_a_device_of_a_set_to_no_connection() {
     assert!(!b.store().data.keys().any(|k| k.starts_with("sender/")));
     assert!(!b.store().data.contains_key("join"));
 }
+
+#[test]
+fn a_removed_device_signs_nothing_and_opens_no_connection() {
+    use crate::device_sets::fixtures::device_remove;
+    let (a, b) = set_of_two();
+    let (a_got, b_got) = (Got::default(), Got::default());
+    // A listener of B from before the removal.
+    let b_listener = AxtNode::listen_with(&b, "127.0.0.1:0", false, FAST).unwrap();
+    let (to_a, from_b) = connect_set(&a, &b, &a_got, &b_got);
+    assert!(!b.lock().unwrap().is_removed().unwrap());
+
+    // A removes B: its DEVICE_REMOVE reaches B in their live connection.
+    let removal = device_remove(&TestKey::named("node a"), &TestKey::named("node b"));
+    lock(&from_b.inner).outgoing.push_back(removal);
+    wait_for(&to_a, |e| {
+        matches!(e, ConnectionEvent::Removed).then_some(())
+    });
+    closed(&to_a);
+    closed(&from_b);
+    assert!(b.lock().unwrap().is_removed().unwrap());
+    assert!(!a.lock().unwrap().is_removed().unwrap());
+
+    // B signs nothing more.
+    let not_accepted = |result: Result<(), Error>| {
+        assert_eq!(
+            result.unwrap_err().code(),
+            Some(crate::ErrorCode::NotAccepted)
+        );
+    };
+    not_accepted(
+        b.lock()
+            .unwrap()
+            .create(ID, &memo(), &memo_value("milk", "two")),
+    );
+    not_accepted(b.lock().unwrap().write_file(&[], None, true).map(|_| ()));
+    // B neither opens nor accepts a connection.
+    let refused = |e: io::Error| {
+        let inner = e.into_inner().unwrap().downcast::<Error>().unwrap();
+        assert_eq!(inner.code(), Some(crate::ErrorCode::NotAccepted));
+    };
+    refused(AxtNode::listen_with(&b, "127.0.0.1:0", false, FAST).unwrap_err());
+    let a_listener = AxtNode::listen_with(&a, "127.0.0.1:0", true, FAST).unwrap();
+    let a_code = |join: bool| crate::QrPayload {
+        join,
+        ..code(
+            TestKey::named("node a").public,
+            a_listener.local_addr().unwrap(),
+        )
+    };
+    for join in [false, true] {
+        let connected = AxtNode::connect_with(&b, &a_code(join), callbacks(&b_got), FAST);
+        refused(connected.unwrap_err());
+    }
+    let address = b_listener.local_addr().unwrap();
+    let client = AxtNode::connect_with(
+        &a,
+        &code(TestKey::named("node b").public, address),
+        callbacks(&a_got),
+        FAST,
+    )
+    .unwrap();
+    refused(b_listener.accept(callbacks(&b_got)).unwrap_err());
+    closed(&client);
+
+    // The state stays: B opened again with its key is still removed, with a new key not.
+    let data = b.lock().unwrap().store().data.clone();
+    let reopen = |name: &str| {
+        AxtNode::open(
+            MemoryStore { data: data.clone() },
+            TestKey::named(name).seed,
+            crate::keys::EncryptionSeed::new([3; 32]),
+            crate::NodeConfig::new(manifest("Notes", &["org.example.Memo"])),
+        )
+    };
+    assert!(reopen("node b").is_removed().unwrap());
+    assert!(!reopen("node b2").is_removed().unwrap());
+}
