@@ -565,7 +565,7 @@ fn text<'a>(record: &'a Value, name: &str) -> &'a str {
 }
 
 /// The key of an element of a list merged per element.
-fn element_key(key: ElementKey, element: &Value) -> String {
+pub(crate) fn element_key(key: ElementKey, element: &Value) -> String {
     match key {
         ElementKey::Id => {
             let id = text(element, "id");

@@ -260,7 +260,9 @@ pub(crate) struct FileReader<'a> {
 pub enum RecordResult {
     /// The message was applied with this outcome.
     Outcome(Outcome),
-    /// A `WITHDRAW` to an app that is not this one, which leaves the file standing.
+    /// A `WITHDRAW` to an app that is not this one, which leaves the file standing; or,
+    /// from [`crate::AxtNode::apply`], a record of a file of the app's own key, which is
+    /// not kept as a record of a sender.
     Ignored,
     /// A `DATA` of a type that does not fit the app's manifest.
     DoesNotFit,

@@ -10,8 +10,8 @@
 # SHA-256 is checked either way. CI sets neither.
 set -euo pipefail
 
-AXT_VERSION=0.2.0
-AXT_SHA256=76a4a77a8ba7f2b31a3c59481b8e2dd67cbeb0fad03448461bde6e0429c6c0c7
+AXT_VERSION=0.3.1
+AXT_SHA256=4b6516dcfb53a0688e2f586cbf216d36de914d4d749c7a94f792d70a545da353
 BASE=https://github.com/paxel/axt/releases/download/v$AXT_VERSION
 ARCHIVE=axt-$AXT_VERSION.tar.gz
 BUNDLE=axt-v$AXT_VERSION-provenance.sigstore.json

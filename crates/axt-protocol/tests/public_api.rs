@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use axt_protocol::{
-    AxtNode, EncryptionSeed, Error, NodeConfig, Outcome, OutgoingRecord, RecordPolicy,
-    RecordResult, SigningSeed, Store, TypeDescription, Value, new_record_id,
+    AxtNode, EncryptionSeed, Error, NodeConfig, Outcome, OutgoingRecord, RecordChangeKind,
+    RecordPolicy, RecordResult, SigningSeed, Store, TypeDescription, Value, new_record_id,
 };
 
 /// The error of the app's store.
@@ -159,6 +159,7 @@ fn an_app_writes_a_file_that_another_app_applies_in_its_own_transaction() {
             true,
             |store, change| {
                 assert_eq!(change.outcome, Outcome::Applied);
+                assert_eq!(change.kind, RecordChangeKind::Changed);
                 assert_eq!(change.value.as_ref(), Some(&value));
                 store
                     .write(&format!("memo/{}", change.id), b"vet at 10")
@@ -173,4 +174,61 @@ fn an_app_writes_a_file_that_another_app_applies_in_its_own_transaction() {
         RecordResult::Outcome(Outcome::Applied)
     );
     assert!(reader.store().data.contains_key(&format!("memo/{id}")));
+}
+
+#[test]
+fn two_apps_open_a_live_connection_through_the_public_api() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use axt_protocol::{Callbacks, ConnectionEvent};
+
+    let node = |seed: u8, name: &str| {
+        Arc::new(Mutex::new(AxtNode::open(
+            AppStore::default(),
+            SigningSeed::new([seed; 32]),
+            EncryptionSeed::new([seed; 32]),
+            NodeConfig::new(manifest(name)),
+        )))
+    };
+    let callbacks = || Callbacks::<AppStore> {
+        on_record: Box::new(|_, _| Ok(())),
+        current_value: Box::new(|_, _, _| Ok(None)),
+    };
+    let (client, server) = (node(1, "Client"), node(3, "Server"));
+    let server_key = server.lock().unwrap().public_key();
+    let listener = AxtNode::listen(&server, "127.0.0.1:0", false).unwrap();
+    let address = listener.local_addr().unwrap();
+    assert!(listener.join_code().is_none());
+    // The code the server shows, as the client scans it.
+    let code = axt_protocol::QrPayload {
+        signing_key: server_key,
+        encryption_key: None,
+        local: Some(axt_protocol::QrLocal {
+            addresses: vec![address.ip()],
+            port: address.port(),
+        }),
+        relay: None,
+        join: false,
+    };
+    let to_server = AxtNode::connect(&client, &code, callbacks()).unwrap();
+    let to_client = listener.accept(callbacks()).unwrap();
+    let next = |connection: &axt_protocol::Connection<AppStore>| {
+        connection
+            .next_event_within(Duration::from_secs(10))
+            .unwrap()
+    };
+    assert!(matches!(next(&to_server), ConnectionEvent::Opened { key } if key == server_key));
+    assert!(matches!(next(&to_client), ConnectionEvent::Opened { .. }));
+    let ConnectionEvent::KeyUnknown { app_name, .. } = next(&to_client) else {
+        panic!("no first contact");
+    };
+    assert_eq!(app_name.as_deref(), Some("Client"));
+    to_client.accept_key().unwrap();
+    assert!(matches!(next(&to_client), ConnectionEvent::Ready));
+    assert!(matches!(next(&to_server), ConnectionEvent::Ready));
+    to_server.close();
+    assert!(matches!(next(&to_server), ConnectionEvent::Closed));
+    assert!(matches!(next(&to_client), ConnectionEvent::Closed));
+    assert!(to_client.next_event().is_none());
 }

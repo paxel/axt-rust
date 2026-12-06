@@ -83,7 +83,6 @@ pub(crate) fn decode_record(
 ///
 /// `UNDECODABLE` for a value deeper than `types.data_depth`, and `VALUE_INVALID` for a
 /// time value, a relation or an extension that is not valid.
-#[cfg(feature = "conformance")]
 pub(crate) fn check_value(
     schema: &Schema,
     value: &Value,
@@ -184,7 +183,7 @@ pub(crate) fn field_path(path: &str) -> Option<String> {
 
 /// The data depth of `value` (types.md, section 5.7): records, arrays and maps each add
 /// one.
-fn depth(value: &Value) -> usize {
+pub(crate) fn depth(value: &Value) -> usize {
     let deepest = |values: &mut dyn Iterator<Item = &Value>| {
         values.map(depth).max().unwrap_or(0).saturating_add(1)
     };

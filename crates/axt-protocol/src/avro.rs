@@ -114,10 +114,18 @@ pub(crate) fn record_names(schema: &AvroSchema) -> Option<(String, Vec<String>)>
     }
 }
 
+/// The names of the fields of `schema`, a record schema, in their order; none for
+/// another schema.
+pub(crate) fn field_names(schema: &AvroSchema) -> Vec<String> {
+    match schema {
+        AvroSchema::Record(r) => r.fields.iter().map(|f| f.name.clone()).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// The schema of the field `name` of `schema`, a record schema, standing on its own: a
 /// named type it refers to that is defined elsewhere in `schema` is written out in full
 /// where it first appears. `None` for another schema or a record without that field.
-#[cfg(feature = "conformance")]
 pub(crate) fn field_schema(schema: &AvroSchema, name: &str) -> Result<Option<AvroSchema>, String> {
     let resolved = ResolvedSchema::try_from(schema).map_err(|e| e.to_string())?;
     let names = resolved.get_names();
@@ -134,7 +142,6 @@ pub(crate) fn field_schema(schema: &AvroSchema, name: &str) -> Result<Option<Avr
 
 /// The schema of the items of `schema`, an array schema, standing on its own (see
 /// [`field_schema`]); `None` for another schema.
-#[cfg(feature = "conformance")]
 pub(crate) fn items_schema(schema: &AvroSchema) -> Result<Option<AvroSchema>, String> {
     let resolved = ResolvedSchema::try_from(schema).map_err(|e| e.to_string())?;
     let names = resolved.get_names();
@@ -148,7 +155,6 @@ pub(crate) fn items_schema(schema: &AvroSchema) -> Result<Option<AvroSchema>, St
 
 /// Writes out in `schema` the first reference to each named type that `schema` does not
 /// define before it, with the type of `names`.
-#[cfg(feature = "conformance")]
 fn inline_names(
     schema: &mut AvroSchema,
     names: &NamesRef,
@@ -353,6 +359,17 @@ fn read_datum(schema: &AvroSchema, bytes: &[u8]) -> Result<AvroValue, String> {
         return Err(format!("{} bytes are left over", input.len()));
     }
     Ok(value)
+}
+
+/// The number of bytes of the one datum of `schema` at the start of `bytes`.
+pub(crate) fn datum_length(schema: &AvroSchema, bytes: &[u8]) -> Result<usize, String> {
+    configure();
+    let reader = GenericDatumReader::builder(schema)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut input = bytes;
+    reader.read_value(&mut input).map_err(|e| e.to_string())?;
+    Ok(bytes.len().saturating_sub(input.len()))
 }
 
 /// Encodes `value` as one datum of `schema`.

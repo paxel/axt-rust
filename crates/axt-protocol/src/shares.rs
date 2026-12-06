@@ -95,6 +95,29 @@ pub(crate) fn take_version(
     Some((version, if share_again { version } else { state_stamp }))
 }
 
+/// The version of a withdrawal (sections 3.2) or of a sharing again (section 6.2) at a
+/// device that stamps, which counts the versions of the recorded `withdrawals` as seen
+/// first: the version, `None` where it can take no stamp; the record's state stamp after
+/// it, which only a sharing again changes; and the device's highest stamp.
+pub(crate) fn stamp_version(
+    share_again: bool,
+    state_stamp: i64,
+    withdrawals: &[i64],
+    now_ms: i64,
+    highest: i64,
+    r: u16,
+) -> (Option<i64>, i64, i64) {
+    let highest = withdrawals.iter().copied().fold(highest, i64::max);
+    match crate::node::next_stamp(highest, now_ms, r) {
+        None => (None, state_stamp, highest),
+        Some(version) => (
+            Some(version),
+            if share_again { version } else { state_stamp },
+            version,
+        ),
+    }
+}
+
 /// What a device does next for a record and a receiver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Then {

@@ -2,6 +2,7 @@
 //! its AXT state in the app's store (`docs/adr/0001-the-public-api.md` and
 //! `0002-axt-0-2-0.md` of `axt_protocol` for Dart).
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -9,8 +10,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 
+pub(crate) mod extensions;
+mod join;
+mod live;
+mod set;
+
+pub(crate) use set::SetLinks;
+
 use crate::container::write_container;
-use crate::device_sets::{DeviceSetReceiver, KeptRecord, Key, KeyState, KnownSender, RecordState};
+use crate::device_sets::{
+    ChangeResult, DeviceChange, DeviceSetReceiver, KeptRecord, Key, KeyState, KnownSender,
+    RecordState,
+};
 use crate::ed25519::{public_key_of, sign};
 use crate::envelope::{Envelope, Kind, RecordRef, encode_message};
 use crate::error::{Error, ErrorCode};
@@ -22,12 +33,15 @@ use crate::keys::{EncryptionSeed, SigningSeed};
 use crate::links::without_links;
 use crate::manifest::{check_manifest, fit};
 use crate::records::{
-    HeldRecord, HeldState, Outcome, RecordPolicy, checked_record_key, record_key,
+    HeldRecord, HeldState, Outcome, RecordPolicy, checked_record_key, element_key,
+    element_lists_of, record_key, same_value,
 };
 use crate::relation_index::{HeldRelation, RelationResolver, target_sender};
 use crate::schema::Schema;
 use crate::schemas::{axt_schema, axt_schema_text};
+use crate::siblings::{Held, UserStep, read_record, write_record};
 use crate::signing::{short_fingerprint, signed_bytes_of_live_message};
+use crate::sync::{Action, Refused, SchemaPrint, State, kept_to_pass, unhex};
 use crate::type_description::TypeDescription;
 use crate::value::{Value, hex};
 
@@ -93,10 +107,26 @@ pub struct RecordChange {
     /// The record's type, or `None` for a tombstone of a record never seen.
     pub type_name: Option<String>,
     /// The record as the app now holds it, merged with its user's changes; `None` when
-    /// the record is deleted or withdrawn.
+    /// [`RecordChange::kind`] is [`RecordChangeKind::Deleted`] or [`RecordChangeKind::Withdrawn`].
     pub value: Option<Value>,
     /// [`Outcome::Applied`], [`Outcome::Merged`] or [`Outcome::Withdrawn`].
     pub outcome: Outcome,
+    /// What happened to the record.
+    pub kind: RecordChangeKind,
+}
+
+/// What happened to a received record, as [`RecordChange::kind`] gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RecordChangeKind {
+    /// The record is there, new or with a changed value.
+    Changed,
+    /// The sender deleted the record.
+    Deleted,
+    /// A deletion was taken back, and the record is there again. Not reported yet: it
+    /// comes with device sets, whose devices can take back a deletion.
+    Undeleted,
+    /// The sender withdrew the record: it is no longer shared with the app.
+    Withdrawn,
 }
 
 /// A record of a sender, or of the app itself, by the sender's name as
@@ -214,7 +244,8 @@ pub struct FilePreview {
     pub short_fingerprint: String,
     /// The app name of a valid `MANIFEST` in the file, or `None`.
     pub app_name: Option<String>,
-    /// Whether the sender is no known sender, even after the file's chain.
+    /// Whether the sender is no known sender, even after the file's chain; never for a
+    /// file of the app's own key, about which the user is not asked.
     pub first_contact: bool,
     /// Whether the sender is a removed key, so that nothing is applied.
     pub sender_removed: bool,
@@ -275,6 +306,11 @@ pub struct AxtNode<S: Store> {
     readers: BTreeMap<String, TypeDescription>,
     policy: RecordPolicy,
     clock: Clock,
+    /// The channels to the devices of the app's own set with a live connection now.
+    set: SetLinks,
+    /// Whether the app's key is a removed key of its set as far as the node has seen:
+    /// its live connections end on it (`spec/keys.md`, section 5.3).
+    removed: bool,
 }
 
 impl<S: Store> AxtNode<S> {
@@ -291,6 +327,9 @@ impl<S: Store> AxtNode<S> {
         config: NodeConfig,
     ) -> Self {
         let public_key = public_key_of(&signing_seed);
+        // A store that cannot tell now is asked again before anything is signed.
+        let removed =
+            load_own_set(&store, &public_key).is_ok_and(|own| own.removed.contains(&public_key));
         Self {
             store,
             signing_seed,
@@ -304,6 +343,8 @@ impl<S: Store> AxtNode<S> {
                 .collect(),
             policy: config.policy,
             clock: config.clock,
+            set: SetLinks::default(),
+            removed,
         }
     }
 
@@ -322,6 +363,10 @@ impl<S: Store> AxtNode<S> {
     pub fn inspect(&self, file: &[u8]) -> Result<FilePreview, Error> {
         let checked = check_file(file)?;
         let mut receiver = load_receiver(&self.store)?;
+        // The own set takes part as a sender, so that its devices are no first contact.
+        receiver
+            .senders
+            .push(load_own_set(&self.store, &self.public_key)?);
         receiver.receive_chain(&checked.chain);
         let app_name = checked
             .manifest
@@ -366,6 +411,10 @@ impl<S: Store> AxtNode<S> {
     /// [`RecordChange::id`] is the id as the sender wrote it), or `None` for one its user
     /// deleted, by which the library finds its user's own changes.
     ///
+    /// A file whose sender is the app's own key holds records of the app's own set,
+    /// which are never kept as records of a sender: each is [`RecordResult::Ignored`],
+    /// and nothing of the file is applied.
+    ///
     /// # Errors
     ///
     /// The error of `on_record` or `current_value`, or [`Error::Store`] when the store
@@ -386,11 +435,39 @@ impl<S: Store> AxtNode<S> {
             policy,
             ..
         } = self;
-        store.transaction(|store| {
+        let result = store.transaction(|store| {
             let file = &preview.file;
             let mut receiver = load_receiver(store)?;
-            receiver.receive_chain(&file.chain);
+            let own = receive_chain_with_own_set(store, &mut receiver, public_key, &file.chain)?;
             let key = file.sender;
+            let of_own_set = own.current.contains(&key);
+            if of_own_set || own.removed.contains(&key) {
+                // A file of the app's own set: its records are records of the set, never
+                // records received from a sender, and the library does not take them
+                // (`spec/sync.md`, section 13.4). A removed device of the set signs
+                // nothing the app takes.
+                save_senders(store, &receiver)?;
+                let result = if of_own_set {
+                    RecordResult::Ignored
+                } else {
+                    RecordResult::SenderRemoved
+                };
+                return Ok(FileResult {
+                    accepted: true,
+                    records: file
+                        .records
+                        .iter()
+                        .map(|message| {
+                            let (id, version) = message.record();
+                            FileRecordResult {
+                                id: id.to_owned(),
+                                version,
+                                result,
+                            }
+                        })
+                        .collect(),
+                });
+            }
             if receiver.state_of(&key) == KeyState::Unknown {
                 if !accept_sender {
                     return Ok(FileResult {
@@ -458,6 +535,9 @@ impl<S: Store> AxtNode<S> {
                 removed: &BTreeSet::new(),
             };
             let results = read_file_records(file, reader, &mut held, &mut current, policy);
+            for type_description in file.schemas.values() {
+                keep_received(store, type_description)?;
+            }
             for read in &results {
                 let Some(applied) = &read.applied else {
                     continue;
@@ -480,6 +560,13 @@ impl<S: Store> AxtNode<S> {
                             type_name: applied.held.type_name.clone(),
                             value: applied.value.clone(),
                             outcome: applied.outcome,
+                            kind: if applied.outcome == Outcome::Withdrawn {
+                                RecordChangeKind::Withdrawn
+                            } else if applied.value.is_some() {
+                                RecordChangeKind::Changed
+                            } else {
+                                RecordChangeKind::Deleted
+                            },
                         },
                     )?;
                 }
@@ -488,7 +575,10 @@ impl<S: Store> AxtNode<S> {
                 accepted: true,
                 records: results.into_iter().map(|read| read.result).collect(),
             })
-        })
+        })?;
+        // The file's chain may remove the app's key (`spec/keys.md`, section 5.3).
+        self.removed = self.is_removed()?;
+        Ok(result)
     }
 
     /// Writes an AXT file of `shared`, the app's records shared with `receiver` now, the
@@ -499,7 +589,10 @@ impl<S: Store> AxtNode<S> {
     /// to it before and is no longer shared with it (`spec/shares.md`, sections 5.3 and
     /// 8.2). A record goes without its links (`spec/shares.md`, section 19.1) unless it is
     /// [`OutgoingRecord::with_links`], or `own_user` says that the receiver is an app of
-    /// the app's own user, which gets every record whole.
+    /// the app's own user, which gets every record whole. The description of each
+    /// extension type of the records that go along is in the file beside the records'
+    /// types, when the app knows it among [`NodeConfig::readers`] and the descriptions
+    /// its store keeps (`spec/fields.md`, section 12.2).
     ///
     /// The version of a record is a state stamp (`spec/sync.md`, section 2.2), kept in the
     /// store, that rises when the record's content changes.
@@ -507,16 +600,25 @@ impl<S: Store> AxtNode<S> {
     /// # Errors
     ///
     /// `RECORD_ID_INVALID` for an id that is no UUID, `VALUE_INVALID` for a value that is
-    /// no datum of its type, `MANIFEST_INVALID` for a manifest content that is no
-    /// `axt.Manifest`, `VERSION_INVALID` when no state stamp is left, and
-    /// [`Error::Store`] when the store fails, holds no AXT state the library can read, or
-    /// the system gives no random bytes; the transaction is then rolled back.
+    /// no datum of its type or, for a record whose changes the library stamped, another
+    /// kind or value than its state holds, `MANIFEST_INVALID` for a manifest content that
+    /// is no `axt.Manifest`, `VERSION_INVALID` when no state stamp is left,
+    /// `NOT_ACCEPTED` while a `DEVICE_JOIN` of the app's key is not completed (see
+    /// [`AxtNode::connect`]), `DEVICE_REJECTED` once the app's key is removed from its set
+    /// (see [`AxtNode::is_removed`]), and [`Error::Store`] when the store fails, holds no
+    /// AXT state the library can read, or the system gives no random bytes; the
+    /// transaction is then rolled back.
     pub fn write_file(
         &mut self,
         shared: &[OutgoingRecord<'_>],
         receiver: Option<&[u8; 32]>,
         own_user: bool,
     ) -> Result<Vec<u8>, Error> {
+        self.not_removed()?;
+        self.unfinished_join(None)?;
+        // The descriptions of the extension types go along in every file (`spec/envelope.md`,
+        // section 4.1; `spec/fields.md`, section 12.2).
+        let extensions = self.extension_descriptions(shared, own_user)?;
         let Self {
             store,
             signing_seed,
@@ -530,9 +632,13 @@ impl<S: Store> AxtNode<S> {
             public_key: *public_key,
         };
         let now = || now_ms(clock());
-        store.transaction(|store| {
-            write_file(store, &signer, manifest, &now, shared, receiver, own_user)
-        })
+        let outgoing = Outgoing {
+            shared,
+            receiver,
+            own_user,
+            extensions: &extensions,
+        };
+        store.transaction(|store| write_file(store, &signer, manifest, &now, &outgoing))
     }
 
     /// The app's own Ed25519 public key.
@@ -550,6 +656,125 @@ impl<S: Store> AxtNode<S> {
     /// The app's store, for the app's own writes beside the library's.
     pub fn store_mut(&mut self) -> &mut S {
         &mut self.store
+    }
+
+    /// The app's user creates the record `id` of `type_description` with `value`: the
+    /// library stamps every field and takes the record's state stamp, its version toward
+    /// other apps (`spec/sync.md`, sections 3.5 and 5.1). Like every change of its user,
+    /// it goes to the other devices of the app's own set with a live connection now, and
+    /// to the others in their next one.
+    ///
+    /// # Errors
+    ///
+    /// `RECORD_ID_INVALID` for an id that is no UUID or of a record the library holds
+    /// already, `VALUE_INVALID` for a value that is no datum of its type,
+    /// `VERSION_INVALID` when no stamps are left for a change (section 2.3),
+    /// `DEVICE_REJECTED` once the app's key is removed from its set (see
+    /// [`AxtNode::is_removed`]), and [`Error::Store`] when the store fails, holds no AXT
+    /// state the library can read, or the system gives no random bytes; the transaction
+    /// is then rolled back.
+    pub fn create(
+        &mut self,
+        id: &str,
+        type_description: &TypeDescription,
+        value: &Value,
+    ) -> Result<(), Error> {
+        let key = checked_record_key(id)?;
+        self.device_step(|store, device, _| {
+            if device.record(&key).is_some() {
+                return Err(refused(&key, Refused::Held));
+            }
+            let values = field_values(type_description.schema(), value)?;
+            save_description(store, type_description)?;
+            device.hold_description(type_description);
+            let step = device.user_step(
+                id,
+                type_description.name(),
+                Action::Create(values),
+                type_description.fingerprint().0,
+            )?;
+            user_step(&key, step)
+        })
+    }
+
+    /// The app's user changes the record `id` to `new_value`: the library stamps, with
+    /// one stamp, the fields whose value differs from the state it holds, then takes a new
+    /// state stamp (`spec/sync.md`, section 3.5). A value that changes no field changes
+    /// nothing. The writer is the app's own type of the record's type among
+    /// [`NodeConfig::readers`], or else the type the record was last written with.
+    ///
+    /// # Errors
+    ///
+    /// `RECORD_ID_INVALID` for an id that is no UUID, of no record the library holds, or
+    /// of a deleted record, `VALUE_INVALID` for a value that is no datum of its type,
+    /// `VERSION_INVALID` when no stamps are left for a change, and `NOT_ACCEPTED` and
+    /// [`Error::Store`] as for [`AxtNode::create`].
+    pub fn change(&mut self, id: &str, new_value: &Value) -> Result<(), Error> {
+        let key = checked_record_key(id)?;
+        self.device_step(|store, device, readers| {
+            let held = device
+                .record(&key)
+                .cloned()
+                .ok_or_else(|| refused(&key, Refused::Unknown))?;
+            if held.full.state.deleted() {
+                return Err(refused(&key, Refused::Deleted));
+            }
+            let writer = match readers.get(&held.type_name) {
+                Some(reader) => reader.clone(),
+                None => load_description(store, &written_with(&held))?,
+            };
+            let values = field_values(writer.schema(), new_value)?;
+            let changed = changed_values(store, &writer, &held.full.state, values)?;
+            if changed.is_empty() {
+                return Ok(((), Vec::new()));
+            }
+            save_description(store, &writer)?;
+            device.hold_description(&writer);
+            let step = device.user_step(
+                id,
+                &held.type_name,
+                Action::Set(changed),
+                writer.fingerprint().0,
+            )?;
+            user_step(&key, step)
+        })
+    }
+
+    /// The app's user deletes the record `id`, which is there (`spec/sync.md`, section
+    /// 3.5); its field states stay, so that [`AxtNode::undelete`] brings it back whole.
+    ///
+    /// # Errors
+    ///
+    /// `RECORD_ID_INVALID` for an id that is no UUID, of no record the library holds, or
+    /// of a deleted record, `VERSION_INVALID` when no stamps are left for a change, and
+    /// `NOT_ACCEPTED` and [`Error::Store`] as for [`AxtNode::create`].
+    pub fn delete(&mut self, id: &str) -> Result<(), Error> {
+        self.remove(id, Action::Delete)
+    }
+
+    /// The app's user takes back the deletion of the record `id`, which is deleted
+    /// (`spec/sync.md`, section 3.5); no field changes.
+    ///
+    /// # Errors
+    ///
+    /// `RECORD_ID_INVALID` for an id that is no UUID, of no record the library holds, or
+    /// of a record that is there, `VERSION_INVALID` when no stamps are left for a change,
+    /// and `NOT_ACCEPTED` and [`Error::Store`] as for [`AxtNode::create`].
+    pub fn undelete(&mut self, id: &str) -> Result<(), Error> {
+        self.remove(id, Action::TakeBack)
+    }
+
+    /// [`AxtNode::delete`] or [`AxtNode::undelete`].
+    fn remove(&mut self, id: &str, action: Action) -> Result<(), Error> {
+        let key = checked_record_key(id)?;
+        self.device_step(|_, device, _| {
+            let held = device
+                .record(&key)
+                .cloned()
+                .ok_or_else(|| refused(&key, Refused::Unknown))?;
+            let step = device.user_step(id, &held.type_name, action, written_with(&held))?;
+            user_step(&key, step)
+        })
     }
 
     /// The record that a relation of a record of `holder_sender` points at, with `target`
@@ -720,6 +945,87 @@ fn load_receiver<S: Store>(store: &S) -> Result<DeviceSetReceiver, Error> {
         }
     }
     Ok(receiver)
+}
+
+/// The app's own set (`spec/sync.md`, section 7.1): its current and its removed keys,
+/// kept at `own_set`, named by the app's own key as hexadecimal text; the app's own key
+/// alone until a chain adds a device.
+fn load_own_set<S: Store>(store: &S, public_key: &Key) -> Result<KnownSender, Error> {
+    let mut own = KnownSender {
+        name: hex(public_key),
+        current: BTreeSet::from([*public_key]),
+        ..KnownSender::default()
+    };
+    if let Some(json) = read_json(store, "own_set")? {
+        own.current = keys_of(&json, "current", "own_set")?;
+        own.removed = keys_of(&json, "removed", "own_set")?;
+    }
+    Ok(own)
+}
+
+/// The `DEVICE_ADD` and `DEVICE_REMOVE` messages of the app's own set that the store
+/// keeps at `own_set`, in the order in which they were applied, to be sent on
+/// (`spec/protocol.md`, section 3.1).
+pub(crate) fn own_chain<S: Store>(store: &S) -> Result<Vec<Vec<u8>>, Error> {
+    let Some(json) = read_json(store, "own_set")? else {
+        return Ok(Vec::new());
+    };
+    json.get("chain")
+        .and_then(Json::as_array)
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .map(|m| {
+            m.as_str()
+                .and_then(unhex)
+                .ok_or_else(|| unreadable("own_set"))
+        })
+        .collect()
+}
+
+/// Takes `chain` into `receiver` and the app's own set, which takes part as a sender
+/// (`spec/keys.md`, section 5.5), and saves the own set, with the messages of the chain
+/// that changed it, when the chain changed it; gives the own set. The receiver's
+/// senders are the caller's to save.
+fn receive_chain_with_own_set<S: Store>(
+    store: &mut S,
+    receiver: &mut DeviceSetReceiver,
+    public_key: &Key,
+    chain: &[Vec<u8>],
+) -> Result<KnownSender, Error> {
+    let before = load_own_set(store, public_key)?;
+    receiver.senders.push(before.clone());
+    let results = receiver.receive_chain(chain);
+    let at = receiver
+        .senders
+        .iter()
+        .position(|s| s.current.contains(public_key) || s.removed.contains(public_key));
+    let own = match at {
+        Some(at) => receiver.senders.remove(at),
+        None => before.clone(),
+    };
+    if own.current != before.current || own.removed != before.removed {
+        let of_own = |key: &Key| own.current.contains(key) || own.removed.contains(key);
+        let mut kept = own_chain(store)?;
+        for (message, result) in chain.iter().zip(results) {
+            let applied = result == ChangeResult::Applied
+                && DeviceChange::decode(message)
+                    .is_ok_and(|change| of_own(&change.signer) || of_own(&change.device));
+            if applied && !kept.contains(message) {
+                kept.push(message.clone());
+            }
+        }
+        let hexes = |keys: &BTreeSet<Key>| keys.iter().map(|k| hex(k)).collect::<Vec<_>>();
+        write_json(
+            store,
+            "own_set",
+            &json!({
+                "current": hexes(&own.current),
+                "removed": hexes(&own.removed),
+                "chain": kept.iter().map(|m| hex(m)).collect::<Vec<_>>(),
+            }),
+        )?;
+    }
+    Ok(own)
 }
 
 /// Saves the receiver's known senders and their joins.
@@ -943,6 +1249,188 @@ fn version_of<S: Store>(
     Ok(version)
 }
 
+/// The fingerprint of the type a record of the set was last written with: the one its
+/// user last wrote it with, or else the schema of its latest field state.
+fn written_with(held: &Held) -> SchemaPrint {
+    held.description
+        .or_else(|| {
+            held.full
+                .state
+                .fields
+                .values()
+                .max_by_key(|f| (f.stamp, f.device))
+                .map(|f| f.schema)
+        })
+        .unwrap_or_default()
+}
+
+/// What a step of the app's user to the record `id` comes to: the messages it sends, or
+/// the error of a change the record does not allow or that has no stamps left.
+fn user_step(id: &str, step: UserStep) -> Result<((), Vec<Vec<u8>>), Error> {
+    match step {
+        UserStep::Made(sent) => Ok(((), sent)),
+        UserStep::Refused(why) => Err(refused(id, why)),
+        UserStep::NotMade => Err(Error::axt(
+            ErrorCode::VersionInvalid,
+            "no stamps are left for a change",
+        )),
+    }
+}
+
+/// Keeps the description of a type that field states are written with, by its
+/// fingerprint (`spec/sync.md`, section 3.1).
+fn save_description<S: Store>(
+    store: &mut S,
+    type_description: &TypeDescription,
+) -> Result<(), Error> {
+    let key = format!("description/{}", hex(&type_description.fingerprint().0));
+    if store.read(&key).map_err(Error::store)?.is_none() {
+        write_json(store, &key, &type_description.to_json())?;
+    }
+    Ok(())
+}
+
+/// Keeps the description of a type that arrived from another app, in a file or an
+/// accepted offer, with its schema, by its fingerprint: [`AxtNode::write_file`] and
+/// [`crate::Connection::send`] find it there for an extension of the type
+/// (`spec/fields.md`, section 12.2).
+fn keep_received<S: Store>(store: &mut S, type_description: &TypeDescription) -> Result<(), Error> {
+    let key = format!("schema/{}", hex(&type_description.fingerprint().0));
+    if store.read(&key).map_err(Error::store)?.is_none() {
+        write_json(store, &key, &json!(type_description.schema_text()))?;
+    }
+    save_description(store, type_description)
+}
+
+/// The description the store keeps for the fingerprint `print`.
+fn load_description<S: Store>(store: &S, print: &SchemaPrint) -> Result<TypeDescription, Error> {
+    let key = format!("description/{}", hex(print));
+    let json = read_json(store, &key)?.ok_or_else(|| unreadable(&key))?;
+    TypeDescription::from_json(&json).map_err(|_| unreadable(&key))
+}
+
+/// The error of a change that the record does not allow.
+fn refused(id: &str, why: Refused) -> Error {
+    let message = match why {
+        Refused::Held => "the library holds the record already",
+        Refused::Unknown => "the library holds no record",
+        Refused::Deleted => "the record is deleted",
+        Refused::There => "the record is not deleted",
+    };
+    Error::axt(ErrorCode::RecordIdInvalid, format!("{id}: {message}"))
+}
+
+/// The schema of an order part: the key texts of a list's elements (`spec/sync.md`,
+/// section 25.2).
+fn order_schema() -> Result<Schema, Error> {
+    Schema::parse(r#"{"type":"array","items":"string"}"#)
+}
+
+/// The bytes of each field of `value`, a record of `schema`, in the Avro binary encoding
+/// of its type; a list merged per element as its order part and one element part for
+/// each element (`spec/sync.md`, sections 3.1 and 25.2).
+fn field_values(schema: &Schema, value: &Value) -> Result<BTreeMap<String, Vec<u8>>, Error> {
+    let invalid = |e: String| Error::axt(ErrorCode::ValueInvalid, e);
+    schema.encode_datum(value).map_err(invalid)?;
+    let Value::Record(fields) = value else {
+        return Err(invalid("the value is no record".into()));
+    };
+    let lists = element_lists_of(schema);
+    let mut out = BTreeMap::new();
+    for (name, field) in fields {
+        let field_schema = schema
+            .field_schema(name)
+            .ok_or_else(|| invalid(format!("{name} is no field of the type")))?;
+        let (Some(key), Value::Array(elements)) = (lists.get(name), field) else {
+            out.insert(
+                name.clone(),
+                field_schema.encode_datum(field).map_err(invalid)?,
+            );
+            continue;
+        };
+        let items = field_schema
+            .items_schema()
+            .ok_or_else(|| invalid(format!("{name} is no list")))?;
+        let mut order = Vec::with_capacity(elements.len());
+        for element in elements {
+            let text = element_key(*key, element);
+            let mut part = vec![2];
+            part.extend(items.encode_datum(element).map_err(invalid)?);
+            out.insert(format!("{name}/{text}"), part);
+            order.push(Value::String(text));
+        }
+        let order = order_schema()?
+            .encode_datum(&Value::Array(order))
+            .map_err(invalid)?;
+        out.insert(name.clone(), order);
+    }
+    Ok(out)
+}
+
+/// The value of the field state `name` with the bytes `bytes`, written with `schema`;
+/// `None` where it does not decode.
+fn part_value(schema: &Schema, name: &str, bytes: &[u8]) -> Option<Value> {
+    match name.split_once('/') {
+        Some((list, _)) => {
+            let items = schema.field_schema(list)?.items_schema()?;
+            match bytes.split_first()? {
+                (0, []) => Some(Value::Null),
+                (2, element) => items.decode_datum(element).ok(),
+                _ => None,
+            }
+        }
+        None if element_lists_of(schema).contains_key(name) => {
+            order_schema().ok()?.decode_datum(bytes).ok()
+        }
+        None => schema.field_schema(name)?.decode_datum(bytes).ok(),
+    }
+}
+
+/// Of `values`, the fields and parts of the writer `writer`, those whose value differs
+/// from the field state that `state` holds, with the removal mark of each element that
+/// `state` holds and a list of `values` lacks (`spec/sync.md`, sections 3.5 and 25.3).
+fn changed_values<S: Store>(
+    store: &S,
+    writer: &TypeDescription,
+    state: &State,
+    values: BTreeMap<String, Vec<u8>>,
+) -> Result<BTreeMap<String, Vec<u8>>, Error> {
+    let mut schemas: HashMap<SchemaPrint, Schema> = HashMap::new();
+    schemas.insert(writer.fingerprint().0, writer.schema().clone());
+    let lists = element_lists_of(writer.schema());
+    let mut out = BTreeMap::new();
+    for (name, old) in &state.fields {
+        let removed = matches!(name.split_once('/'), Some((list, key))
+            if lists.contains_key(list) && !key.contains('/'))
+            && !values.contains_key(name)
+            && old.value.as_deref().and_then(<[u8]>::first) == Some(&2);
+        if removed {
+            out.insert(name.clone(), vec![0]);
+        }
+    }
+    for (name, bytes) in values {
+        if let Some(old) = state.fields.get(&name)
+            && let Some(old_value) = &old.value
+        {
+            let schema = match schemas.entry(old.schema) {
+                Entry::Occupied(known) => known.into_mut(),
+                Entry::Vacant(slot) => {
+                    slot.insert(load_description(store, &old.schema)?.schema().clone())
+                }
+            };
+            let before = part_value(schema, &name, old_value);
+            let after = part_value(writer.schema(), &name, &bytes);
+            if let (Some(before), Some(after)) = (before, after)
+                && same_value(&before, &after)
+            {
+                continue;
+            }
+        }
+        out.insert(name, bytes);
+    }
+    Ok(out)
+}
+
 /// The app's own key, to sign with.
 struct Signer<'a> {
     seed: &'a SigningSeed,
@@ -953,6 +1441,17 @@ impl Signer<'_> {
     /// The datum of a message of `kind` of the app, signed: the envelope without the
     /// marker and the fingerprint of a live message.
     fn datum(
+        &self,
+        kind: Kind,
+        record: Option<RecordRef>,
+        body: Vec<u8>,
+    ) -> Result<Vec<u8>, Error> {
+        let message = self.message(kind, record, body)?;
+        Ok(message.get(10..).map(<[u8]>::to_vec).unwrap_or_default())
+    }
+
+    /// The live message of `kind` of the app, signed.
+    fn message(
         &self,
         kind: Kind,
         record: Option<RecordRef>,
@@ -971,7 +1470,7 @@ impl Signer<'_> {
         if let Some((_, last)) = message.split_last_chunk_mut::<64>() {
             *last = signature;
         }
-        Ok(message.get(10..).map(<[u8]>::to_vec).unwrap_or_default())
+        Ok(message)
     }
 }
 
@@ -1005,16 +1504,99 @@ fn axt_body(name: &str, value: &Value, code: ErrorCode) -> Result<Vec<u8>, Error
         .map_err(|e| Error::axt(code, e))
 }
 
+/// `VALUE_INVALID` when the app passes for the stamped record `id`, whose state is
+/// `held`, another kind or another value than that state holds: the record goes out
+/// under its state stamp, which names that state (`spec/sync.md`, section 5.1).
+fn differs_from_state<S: Store>(
+    store: &S,
+    id: &str,
+    held: &Held,
+    record: Option<&(&TypeDescription, Value)>,
+) -> Result<(), Error> {
+    let mismatch = |why: &str| {
+        Error::axt(
+            ErrorCode::ValueInvalid,
+            format!("{id}: {why} than the library holds for the record"),
+        )
+    };
+    match (record, held.full.state.deleted()) {
+        (None, true) => Ok(()),
+        (None, false) => Err(mismatch("a deletion of a record that is there, other")),
+        (Some(_), true) => Err(mismatch("a value of a deleted record, other")),
+        (Some((type_description, value)), false) => {
+            if type_description.name() != held.type_name {
+                return Err(mismatch("another type"));
+            }
+            let values = field_values(type_description.schema(), value)?;
+            if changed_values(store, type_description, &held.full.state, values)?.is_empty() {
+                Ok(())
+            } else {
+                Err(mismatch("another value"))
+            }
+        }
+    }
+}
+
+/// What [`AxtNode::write_file`] writes: the records, the receiver, whether it is an app
+/// of the app's own user, and the descriptions of the extension types of the records.
+struct Outgoing<'r, 'a> {
+    shared: &'r [OutgoingRecord<'a>],
+    receiver: Option<&'r Key>,
+    own_user: bool,
+    extensions: &'r [TypeDescription],
+}
+
 /// Writes the file of [`AxtNode::write_file`] in the transaction on `store`.
 fn write_file<S: Store>(
     store: &mut S,
     signer: &Signer<'_>,
     manifest: &Value,
     now: &dyn Fn() -> i64,
-    shared: &[OutgoingRecord<'_>],
+    outgoing: &Outgoing<'_, '_>,
+) -> Result<Vec<u8>, Error> {
+    let Outgoing {
+        shared,
+        receiver,
+        own_user,
+        extensions,
+    } = *outgoing;
+    let body = axt_body(
+        "axt.Manifest",
+        &revised_manifest(store, manifest)?,
+        ErrorCode::ManifestInvalid,
+    )?;
+    let mut datums = vec![signer.datum(Kind::Manifest, None, body)?];
+    let mut types: Vec<&TypeDescription> = Vec::new();
+    datums.extend(record_messages(
+        store, signer, now, shared, receiver, own_user, false, &mut types,
+    )?);
+    if let Some(receiver) = receiver {
+        datums.extend(withdrawals(store, signer, now, shared, receiver)?);
+    }
+    signed_file(
+        signer,
+        &extensions::with_extensions(&types, extensions),
+        &datums,
+    )
+}
+
+/// The record messages of `shared` to `receiver`, or of an export, in the transaction on
+/// `store`: the datums of a file, or with `live` the live messages; the writer types of
+/// their `DATA` are added to `types`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parts of a write, as write_file passes them on"
+)]
+fn record_messages<'a, S: Store>(
+    store: &mut S,
+    signer: &Signer<'_>,
+    now: &dyn Fn() -> i64,
+    shared: &[OutgoingRecord<'a>],
     receiver: Option<&Key>,
     own_user: bool,
-) -> Result<Vec<u8>, Error> {
+    live: bool,
+    types: &mut Vec<&'a TypeDescription>,
+) -> Result<Vec<Vec<u8>>, Error> {
     let own_name = hex(&signer.public_key);
     let shared_ids: HashSet<String> = shared
         .iter()
@@ -1023,18 +1605,9 @@ fn write_file<S: Store>(
         .collect();
     let own_keys = BTreeSet::from([signer.public_key]);
     let mut datums = Vec::new();
-    let mut types: Vec<&TypeDescription> = Vec::new();
-    let body = axt_body(
-        "axt.Manifest",
-        &revised_manifest(store, manifest)?,
-        ErrorCode::ManifestInvalid,
-    )?;
-    datums.push(signer.datum(Kind::Manifest, None, body)?);
     let to = receiver.map(|k| hex(k));
-    let mut ids = HashSet::new();
     for record in shared {
         let id = checked_record_key(&record.id)?;
-        ids.insert(id.clone());
         let (kind, body, digest) = match &record.record {
             None => (Kind::Delete, Vec::new(), hex(&Sha256::digest([]))),
             Some((type_description, value)) => {
@@ -1066,26 +1639,46 @@ fn write_file<S: Store>(
             None => (None, None),
         };
         index(store, &own_name, &id, value, schema)?;
-        let mut version = version_of(store, now, &id, &digest)?;
+        // A record whose changes the library stamped has its state stamp as its version
+        // (sync.md, section 5.1); any other the version of its content.
+        let mut held = read_record(store, &id)?;
+        if let Some(held) = &held {
+            differs_from_state(store, &record.id, held, record.record.as_ref())?;
+        }
+        let mut version = match &held {
+            Some(held) => held.full.state.state_stamp.ok_or_else(|| {
+                Error::axt(ErrorCode::VersionInvalid, "the record has no state stamp")
+            })?,
+            None => version_of(store, now, &id, &digest)?,
+        };
         if let Some(to) = &to {
             let withdrawal = read_json(store, &format!("withdrawal/{to}/{id}"))?;
             if withdrawal
                 .and_then(|w| w.as_i64())
                 .is_some_and(|w| w >= version)
             {
-                // Shared again: a version above the withdrawal (shares.md, section 6.2).
+                // Shared again: a version above the withdrawal (shares.md, section 6.2),
+                // a new state stamp of a stamped record (sync.md, section 3.3).
                 version = stamp(store, now)?;
-                save_own(store, &id, version, &digest)?;
+                match &mut held {
+                    Some(held) => {
+                        held.full.state.state_stamp = Some(version);
+                        held.to_pass = kept_to_pass(held.to_pass, Some(version));
+                        write_record(store, &id, held)?;
+                    }
+                    None => save_own(store, &id, version, &digest)?,
+                }
             }
         }
-        datums.push(signer.datum(
-            kind,
-            Some(RecordRef {
-                id: record.id.clone(),
-                version,
-            }),
-            body,
-        )?);
+        let record_ref = Some(RecordRef {
+            id: record.id.clone(),
+            version,
+        });
+        datums.push(if live {
+            signer.message(kind, record_ref, body)?
+        } else {
+            signer.datum(kind, record_ref, body)?
+        });
         if let Some(to) = &to {
             // Sending the record again supersedes its last withdrawal.
             store
@@ -1098,48 +1691,64 @@ fn write_file<S: Store>(
             )?;
         }
     }
-    if let (Some(to), Some(receiver)) = (&to, receiver) {
-        let prefix = format!("sent/{to}/");
-        for (key, sent) in list_json(store, &prefix)? {
-            let id = key.strip_prefix(&prefix).unwrap_or_default().to_owned();
-            if ids.contains(&id) {
-                continue;
-            }
-            let sent_id = sent
-                .get("id")
-                .and_then(Json::as_str)
-                .ok_or_else(|| unreadable(&key))?
-                .to_owned();
-            let withdrawal_key = format!("withdrawal/{to}/{id}");
-            let withdrawal = read_json(store, &withdrawal_key)?;
-            let version = if sent.get("kind").and_then(Json::as_str) == Some("DATA") {
-                let version = stamp(store, now)?;
-                write_json(store, &withdrawal_key, &json!(version))?;
-                version
-            } else if let Some(withdrawal) = withdrawal {
-                withdrawal
-                    .as_i64()
-                    .ok_or_else(|| unreadable(&withdrawal_key))?
-            } else {
-                continue;
-            };
-            let body = axt_body(
-                "axt.Withdraw",
-                &Value::Record(vec![("to".into(), Value::Fixed(receiver.to_vec()))]),
-                ErrorCode::InvalidMessage,
-            )?;
-            datums.push(signer.datum(
-                Kind::Withdraw,
-                Some(RecordRef {
-                    id: sent_id.clone(),
-                    version,
-                }),
-                body,
-            )?);
-            write_json(store, &key, &json!({"kind": "WITHDRAW", "id": sent_id}))?;
+    Ok(datums)
+}
+
+/// The `WITHDRAW` datums of a file to `receiver` for every record sent to it before that
+/// is not among `shared` now, in the transaction on `store`.
+fn withdrawals<S: Store>(
+    store: &mut S,
+    signer: &Signer<'_>,
+    now: &dyn Fn() -> i64,
+    shared: &[OutgoingRecord<'_>],
+    receiver: &Key,
+) -> Result<Vec<Vec<u8>>, Error> {
+    let to = hex(receiver);
+    let ids = shared
+        .iter()
+        .map(|record| checked_record_key(&record.id))
+        .collect::<Result<HashSet<_>, Error>>()?;
+    let mut datums = Vec::new();
+    let prefix = format!("sent/{to}/");
+    for (key, sent) in list_json(store, &prefix)? {
+        let id = key.strip_prefix(&prefix).unwrap_or_default().to_owned();
+        if ids.contains(&id) {
+            continue;
         }
+        let sent_id = sent
+            .get("id")
+            .and_then(Json::as_str)
+            .ok_or_else(|| unreadable(&key))?
+            .to_owned();
+        let withdrawal_key = format!("withdrawal/{to}/{id}");
+        let withdrawal = read_json(store, &withdrawal_key)?;
+        let version = if sent.get("kind").and_then(Json::as_str) == Some("DATA") {
+            let version = stamp(store, now)?;
+            write_json(store, &withdrawal_key, &json!(version))?;
+            version
+        } else if let Some(withdrawal) = withdrawal {
+            withdrawal
+                .as_i64()
+                .ok_or_else(|| unreadable(&withdrawal_key))?
+        } else {
+            continue;
+        };
+        let body = axt_body(
+            "axt.Withdraw",
+            &Value::Record(vec![("to".into(), Value::Fixed(receiver.to_vec()))]),
+            ErrorCode::InvalidMessage,
+        )?;
+        datums.push(signer.datum(
+            Kind::Withdraw,
+            Some(RecordRef {
+                id: sent_id.clone(),
+                version,
+            }),
+            body,
+        )?);
+        write_json(store, &key, &json!({"kind": "WITHDRAW", "id": sent_id}))?;
     }
-    signed_file(signer, &types, &datums)
+    Ok(datums)
 }
 
 /// The deflated file of `datums`, signed messages of `signer`, with the writer `types`
@@ -1602,7 +2211,7 @@ pub(crate) mod tests {
     }
 
     /// org.example.Memo, of two required texts.
-    fn memo() -> TypeDescription {
+    pub(crate) fn memo() -> TypeDescription {
         object_type(
             "org.example.Memo",
             vec![text_field("text"), text_field("note")],
@@ -1632,6 +2241,43 @@ pub(crate) mod tests {
         )
     }
 
+    /// org.example.Card, a text with extensions.
+    pub(crate) fn card() -> TypeDescription {
+        object_type(
+            "org.example.Card",
+            vec![
+                text_field("text"),
+                json!({"name": "extensions", "doc": "The extensions.", "texts": {},
+                       "kind": {"axt.ExtensionField": {}}}),
+            ],
+        )
+    }
+
+    /// The extension type `name`, of one required text.
+    pub(crate) fn extension_type(name: &str) -> TypeDescription {
+        object_type(name, vec![text_field("text")])
+    }
+
+    /// A card of `text` with the extensions `extensions`, each its name and its data.
+    pub(crate) fn card_value(text: &str, extensions: Vec<(&str, Vec<u8>)>) -> Value {
+        let extensions = extensions
+            .into_iter()
+            .map(|(name, data)| record(vec![("name", s(name)), ("data", Value::Bytes(data))]))
+            .collect();
+        record(vec![
+            ("text", s(text)),
+            ("extensions", Value::Array(extensions)),
+        ])
+    }
+
+    /// The `data` of an extension of `extension`, of one text.
+    pub(crate) fn extension_data(extension: &TypeDescription, text: &str) -> Vec<u8> {
+        extension
+            .schema()
+            .encode_single_object(&record(vec![("text", s(text))]))
+            .unwrap()
+    }
+
     fn take(type_name: &str) -> Value {
         record(vec![
             ("type", s(type_name)),
@@ -1643,7 +2289,7 @@ pub(crate) mod tests {
     }
 
     /// A manifest content of `name` that takes `types`.
-    fn manifest(name: &str, types: &[&str]) -> Value {
+    pub(crate) fn manifest(name: &str, types: &[&str]) -> Value {
         record(vec![
             ("app_name", s(name)),
             ("app_url", Value::Null),
@@ -1659,7 +2305,11 @@ pub(crate) mod tests {
         ])
     }
 
-    fn open(key: &str, manifest: Value, readers: Vec<TypeDescription>) -> AxtNode<MemoryStore> {
+    pub(crate) fn open(
+        key: &str,
+        manifest: Value,
+        readers: Vec<TypeDescription>,
+    ) -> AxtNode<MemoryStore> {
         let mut config = NodeConfig::new(manifest);
         config.readers = readers;
         AxtNode::open(
@@ -1670,7 +2320,7 @@ pub(crate) mod tests {
         )
     }
 
-    fn memo_value(text: &str, note: &str) -> Value {
+    pub(crate) fn memo_value(text: &str, note: &str) -> Value {
         record(vec![("text", s(text)), ("note", s(note))])
     }
 
@@ -1778,6 +2428,65 @@ pub(crate) mod tests {
         assert!(read(&mut reader, &file, true, &held).records.is_empty());
     }
 
+    /// The kinds of the changes that applying `file` reports.
+    fn kinds(node: &mut AxtNode<MemoryStore>, file: &[u8], held: &Held) -> Vec<RecordChangeKind> {
+        let preview = node.inspect(file).unwrap();
+        let mut kinds = Vec::new();
+        node.apply(
+            &preview,
+            true,
+            |_, change| {
+                kinds.push(change.kind);
+                held.borrow_mut().insert(change.id, change.value);
+                Ok(())
+            },
+            |_, _, id| Ok(held.borrow().get(id).cloned().flatten()),
+        )
+        .unwrap();
+        kinds
+    }
+
+    #[test]
+    fn a_change_says_whether_the_record_changed_was_deleted_or_was_withdrawn() {
+        let memo = memo();
+        let mut sender = open("node a", manifest("Sender", &["org.example.Memo"]), vec![]);
+        let mut reader = open(
+            "node b",
+            manifest("Reader", &["org.example.Memo"]),
+            vec![memo.clone()],
+        );
+        let b = TestKey::named("node b").public;
+        let (kept, gone) = (new_record_id().unwrap(), new_record_id().unwrap());
+        let held = Held::default();
+        let mut write = |records: Vec<OutgoingRecord<'_>>| {
+            sender.write_file(&records, Some(&b), false).unwrap()
+        };
+
+        let file = write(vec![
+            OutgoingRecord::new(&kept, &memo, memo_value("vet", "")),
+            OutgoingRecord::new(&gone, &memo, memo_value("cat", "")),
+        ]);
+        assert_eq!(
+            kinds(&mut reader, &file, &held),
+            [RecordChangeKind::Changed, RecordChangeKind::Changed]
+        );
+        let file = write(vec![
+            OutgoingRecord::new(&kept, &memo, memo_value("vet at 10", "")),
+            OutgoingRecord::deleted(&gone),
+        ]);
+        assert_eq!(
+            kinds(&mut reader, &file, &held),
+            [RecordChangeKind::Changed, RecordChangeKind::Deleted]
+        );
+        assert_eq!(held.borrow()[&gone], None);
+        let file = write(vec![]);
+        assert_eq!(
+            kinds(&mut reader, &file, &held),
+            [RecordChangeKind::Withdrawn]
+        );
+        assert_eq!(held.borrow()[&kept], None);
+    }
+
     #[test]
     fn an_export_has_no_withdrawals_and_a_record_that_does_not_fit() {
         let memo = memo();
@@ -1846,6 +2555,101 @@ pub(crate) mod tests {
         let preview = reader.inspect(&file).unwrap();
         assert!(preview.sender_removed);
         let result = read_preview(&mut reader, &preview, true, &Held::default()).unwrap();
+        assert_eq!(results(&result), ["SENDER_REMOVED"]);
+    }
+
+    #[test]
+    fn a_file_of_the_own_key_is_not_kept_as_records_of_a_sender() {
+        let memo = memo();
+        let mut node = open("node a", manifest("Sender", &["org.example.Memo"]), vec![]);
+        let file = node
+            .write_file(
+                &[OutgoingRecord::new(
+                    new_record_id().unwrap(),
+                    &memo,
+                    memo_value("x", ""),
+                )],
+                None,
+                false,
+            )
+            .unwrap();
+        let preview = node.inspect(&file).unwrap();
+        assert!(!preview.first_contact);
+        let result = read_preview(&mut node, &preview, true, &Held::default()).unwrap();
+        assert!(result.accepted);
+        assert_eq!(results(&result), ["IGNORED"]);
+        let own = hex(&node.public_key());
+        assert!(
+            read_json(node.store(), &format!("sender/{own}"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A file of `signer` with `chain` before the record `memo_value(text, "")`.
+    fn file_with_chain(signer: &TestKey, chain: &[Vec<u8>], text: &str) -> Vec<u8> {
+        let memo = memo();
+        let signer = Signer {
+            seed: &signer.seed,
+            public_key: signer.public,
+        };
+        let mut types = Vec::new();
+        let records = record_messages(
+            &mut MemoryStore::default(),
+            &signer,
+            &|| 1_700_000_000_000,
+            &[OutgoingRecord::new(
+                new_record_id().unwrap(),
+                &memo,
+                memo_value(text, ""),
+            )],
+            None,
+            false,
+            false,
+            &mut types,
+        )
+        .unwrap();
+        let mut datums: Vec<Vec<u8>> = chain.iter().map(|m| m[10..].to_vec()).collect();
+        datums.extend(records);
+        signed_file(&signer, &types, &datums).unwrap()
+    }
+
+    #[test]
+    fn a_file_of_a_device_of_the_own_set_is_no_first_contact_and_not_kept() {
+        use crate::device_sets::fixtures::{device_add, device_remove};
+        let (a, b, c) = (
+            TestKey::named("node a"),
+            TestKey::named("node b"),
+            TestKey::named("node c"),
+        );
+        let mut node = open("node a", manifest("A", &["org.example.Memo"]), vec![memo()]);
+        // Without the chain, b is a first contact.
+        let plain = file_with_chain(&b, &[], "x");
+        assert!(node.inspect(&plain).unwrap().first_contact);
+        // The chain in which a adds b makes b a device of a's own set.
+        let joined = file_with_chain(&b, &[device_add(&a, &b)], "y");
+        let preview = node.inspect(&joined).unwrap();
+        assert!(!preview.first_contact);
+        let result = read_preview(&mut node, &preview, false, &Held::default()).unwrap();
+        assert!(result.accepted);
+        assert_eq!(results(&result), ["IGNORED"]);
+        let own_set = read_json(node.store(), "own_set").unwrap().unwrap();
+        assert_eq!(own_set["current"].as_array().unwrap().len(), 2);
+        assert!(
+            read_json(node.store(), &format!("sender/{}", hex(&b.public)))
+                .unwrap()
+                .is_none()
+        );
+        // The set is kept: a later file of b without a chain is of the set as well.
+        let preview = node.inspect(&plain).unwrap();
+        assert!(!preview.first_contact);
+        let result = read_preview(&mut node, &preview, false, &Held::default()).unwrap();
+        assert_eq!(results(&result), ["IGNORED"]);
+        // A device that b adds is of the set too; once removed, it signs nothing taken.
+        let file = file_with_chain(&c, &[device_add(&b, &c), device_remove(&a, &c)], "z");
+        let preview = node.inspect(&file).unwrap();
+        assert!(!preview.first_contact);
+        let result = read_preview(&mut node, &preview, false, &Held::default()).unwrap();
         assert_eq!(results(&result), ["SENDER_REMOVED"]);
     }
 
@@ -2461,5 +3265,445 @@ pub(crate) mod tests {
             held.borrow()[&id],
             Some(note_value("n", vec![theirs, added, mine]))
         );
+    }
+
+    fn own_state(node: &AxtNode<MemoryStore>, id: &str) -> crate::siblings::Held {
+        read_record(node.store(), &id.to_lowercase())
+            .unwrap()
+            .unwrap()
+    }
+
+    fn stamp_of_field(held: &crate::siblings::Held, name: &str) -> i64 {
+        held.full.state.fields[name].stamp
+    }
+
+    fn code(result: Result<(), Error>) -> Option<ErrorCode> {
+        result.err().and_then(|e| e.code())
+    }
+
+    #[test]
+    fn create_stamps_every_field_then_the_state_stamp() {
+        let memo = memo();
+        let mut node = open("node a", manifest("S", &[]), vec![]);
+        let id = new_record_id().unwrap();
+        node.create(&id, &memo, &memo_value("hello", "n")).unwrap();
+        let held = own_state(&node, &id);
+        assert_eq!(held.type_name, "org.example.Memo");
+        let text = &held.full.state.fields["text"];
+        assert_eq!(text.device, node.public_key());
+        assert_eq!(text.schema, memo.fingerprint().0);
+        assert_eq!(text.stamp, stamp_of_field(&held, "note"));
+        let state_stamp = held.full.state.state_stamp.unwrap();
+        assert!(state_stamp > text.stamp);
+        assert!(held.full.state.removal.is_none());
+        assert_eq!(
+            read_json(node.store(), "stamp").unwrap(),
+            Some(json!(state_stamp))
+        );
+        assert_eq!(
+            code(node.create(&id, &memo, &memo_value("again", ""))),
+            Some(ErrorCode::RecordIdInvalid)
+        );
+        assert_eq!(
+            code(node.create("no uuid", &memo, &memo_value("", ""))),
+            Some(ErrorCode::RecordIdInvalid)
+        );
+        assert_eq!(
+            code(node.create(&new_record_id().unwrap(), &memo, &s("no record"))),
+            Some(ErrorCode::ValueInvalid)
+        );
+    }
+
+    #[test]
+    fn change_stamps_only_the_fields_that_differ() {
+        let memo = memo();
+        let mut node = open("node a", manifest("S", &[]), vec![]);
+        let id = new_record_id().unwrap();
+        node.create(&id, &memo, &memo_value("hello", "n")).unwrap();
+        let before = own_state(&node, &id);
+        node.change(&id, &memo_value("hello", "changed")).unwrap();
+        let after = own_state(&node, &id);
+        assert_eq!(
+            after.full.state.fields["text"],
+            before.full.state.fields["text"]
+        );
+        let note = stamp_of_field(&after, "note");
+        assert!(note > before.full.state.state_stamp.unwrap());
+        assert!(after.full.state.state_stamp.unwrap() > note);
+        // A value that changes no field takes no stamp.
+        node.change(&id, &memo_value("hello", "changed")).unwrap();
+        assert_eq!(own_state(&node, &id).full.state, after.full.state);
+        assert_eq!(
+            code(node.change(&new_record_id().unwrap(), &memo_value("", ""))),
+            Some(ErrorCode::RecordIdInvalid)
+        );
+    }
+
+    #[test]
+    fn delete_and_undelete_set_the_removal_and_keep_the_fields() {
+        let memo = memo();
+        let mut node = open("node a", manifest("S", &[]), vec![]);
+        let id = new_record_id().unwrap();
+        node.create(&id, &memo, &memo_value("hello", "n")).unwrap();
+        assert_eq!(code(node.undelete(&id)), Some(ErrorCode::RecordIdInvalid));
+        node.delete(&id).unwrap();
+        let deleted = own_state(&node, &id);
+        assert!(deleted.full.state.deleted());
+        assert_eq!(code(node.delete(&id)), Some(ErrorCode::RecordIdInvalid));
+        assert_eq!(
+            code(node.change(&id, &memo_value("x", "y"))),
+            Some(ErrorCode::RecordIdInvalid)
+        );
+        node.undelete(&id).unwrap();
+        let back = own_state(&node, &id);
+        assert!(!back.full.state.deleted());
+        assert_eq!(back.full.state.fields, deleted.full.state.fields);
+        let removal = back.full.state.removal.unwrap();
+        assert!(!removal.stands);
+        assert!(removal.stamp > deleted.full.state.state_stamp.unwrap());
+        assert!(back.full.state.state_stamp.unwrap() > removal.stamp);
+        assert_eq!(
+            code(node.delete("no uuid")),
+            Some(ErrorCode::RecordIdInvalid)
+        );
+    }
+
+    #[test]
+    fn a_list_of_relations_is_held_as_parts() {
+        let note = note();
+        let mut node = open("node a", manifest("S", &[]), vec![]);
+        let id = new_record_id().unwrap();
+        let mimi = "1A3C5E7F-9B0D-4C2E-8F4A-6C8E0A2C4E13";
+        let vet = "0b6d2c4e-6f8a-4b1c-9d3e-5f7a9b1c3d5e";
+        let to = |r: &str| relation(r, target(&new_record_id().unwrap(), None));
+        let (to_mimi, to_vet) = (to(mimi), to(vet));
+        node.create(&id, &note, &note_value("n", vec![to_mimi.clone()]))
+            .unwrap();
+        let created = own_state(&node, &id);
+        let names: Vec<&str> = created
+            .full
+            .state
+            .fields
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mimi_part = format!("links/{}", mimi.to_lowercase());
+        assert_eq!(names, ["links", mimi_part.as_str(), "text"]);
+        assert_eq!(
+            created.full.state.fields[&mimi_part]
+                .value
+                .as_deref()
+                .map(|v| v[0]),
+            Some(2)
+        );
+        // Removing Mimi and adding the vet stamps the removal mark, the vet's element
+        // and the order, and leaves the text.
+        node.change(&id, &note_value("n", vec![to_vet])).unwrap();
+        let changed = own_state(&node, &id);
+        let vet_part = format!("links/{vet}");
+        assert_eq!(changed.full.state.fields[&mimi_part].value, Some(vec![0]));
+        let stamp = stamp_of_field(&changed, &vet_part);
+        assert!(stamp > created.full.state.state_stamp.unwrap());
+        assert_eq!(stamp_of_field(&changed, &mimi_part), stamp);
+        assert_eq!(stamp_of_field(&changed, "links"), stamp);
+        assert_eq!(
+            changed.full.state.fields["text"],
+            created.full.state.fields["text"]
+        );
+    }
+
+    #[test]
+    fn a_stamped_record_is_sent_under_its_state_stamp() {
+        let memo = memo();
+        let mut node = open("node a", manifest("S", &[]), vec![]);
+        let id = new_record_id().unwrap();
+        let sent = |node: &mut AxtNode<MemoryStore>, record: OutgoingRecord<'_>| {
+            let file = node.write_file(&[record], None, false).unwrap();
+            check_file(&file).unwrap().records[0].record().1
+        };
+        node.create(&id, &memo, &memo_value("one", "")).unwrap();
+        let first = own_state(&node, &id).full.state.state_stamp.unwrap();
+        assert_eq!(
+            sent(
+                &mut node,
+                OutgoingRecord::new(&id, &memo, memo_value("one", ""))
+            ),
+            first
+        );
+        node.change(&id, &memo_value("two", "")).unwrap();
+        let second = own_state(&node, &id).full.state.state_stamp.unwrap();
+        assert!(second > first);
+        assert_eq!(
+            sent(
+                &mut node,
+                OutgoingRecord::new(&id, &memo, memo_value("two", ""))
+            ),
+            second
+        );
+        node.delete(&id).unwrap();
+        let third = own_state(&node, &id).full.state.state_stamp.unwrap();
+        assert_eq!(sent(&mut node, OutgoingRecord::deleted(&id)), third);
+    }
+
+    #[test]
+    fn a_stamped_record_is_not_sent_with_another_value_or_kind() {
+        let memo = memo();
+        let mut node = open("node a", manifest("S", &[]), vec![]);
+        let id = new_record_id().unwrap();
+        let code = |node: &mut AxtNode<MemoryStore>, record: OutgoingRecord<'_>| {
+            node.write_file(&[record], None, false)
+                .err()
+                .and_then(|e| e.code())
+        };
+        node.create(&id, &memo, &memo_value("one", "")).unwrap();
+        assert_eq!(
+            code(
+                &mut node,
+                OutgoingRecord::new(&id, &memo, memo_value("two", ""))
+            ),
+            Some(ErrorCode::ValueInvalid)
+        );
+        assert_eq!(
+            code(&mut node, OutgoingRecord::deleted(&id)),
+            Some(ErrorCode::ValueInvalid)
+        );
+        assert_eq!(
+            code(
+                &mut node,
+                OutgoingRecord::new(&id, &memo, memo_value("one", ""))
+            ),
+            None
+        );
+        node.delete(&id).unwrap();
+        assert_eq!(
+            code(
+                &mut node,
+                OutgoingRecord::new(&id, &memo, memo_value("one", ""))
+            ),
+            Some(ErrorCode::ValueInvalid)
+        );
+        assert_eq!(code(&mut node, OutgoingRecord::deleted(&id)), None);
+    }
+
+    #[test]
+    fn sharing_a_stamped_record_again_gives_it_a_new_state_stamp() {
+        let memo = memo();
+        let b = TestKey::named("node b").public;
+        let mut node = open("node a", manifest("S", &[]), vec![]);
+        let id = new_record_id().unwrap();
+        node.create(&id, &memo, &memo_value("x", "")).unwrap();
+        let record = OutgoingRecord::new(&id, &memo, memo_value("x", ""));
+        let mut versions = |records: &[OutgoingRecord<'_>]| {
+            let file = node.write_file(records, Some(&b), false).unwrap();
+            check_file(&file)
+                .unwrap()
+                .records
+                .iter()
+                .map(|m| m.record().1)
+                .collect::<Vec<_>>()
+        };
+        let shared = versions(std::slice::from_ref(&record));
+        let withdrawn = versions(&[]);
+        let again = versions(&[record]);
+        assert!(withdrawn[0] > shared[0]);
+        assert!(again[0] > withdrawn[0]);
+        assert_eq!(own_state(&node, &id).full.state.state_stamp, Some(again[0]));
+    }
+
+    #[test]
+    fn a_change_writes_with_the_app_s_own_type_of_the_record() {
+        let memo = memo();
+        let mut node = open("node a", manifest("S", &[]), vec![]);
+        let id = new_record_id().unwrap();
+        node.create(&id, &memo, &memo_value("hello", "n")).unwrap();
+        let before = own_state(&node, &id);
+        // The app's next version of the type adds a field.
+        let memo_2 = object_type(
+            "org.example.Memo",
+            vec![text_field("text"), text_field("note"), text_field("tag")],
+        );
+        let mut config = NodeConfig::new(manifest("S", &[]));
+        config.readers = vec![memo_2.clone()];
+        let store = MemoryStore {
+            data: std::mem::take(&mut node.store_mut().data),
+        };
+        let mut node = AxtNode::open(
+            store,
+            TestKey::named("node a").seed,
+            EncryptionSeed::new([3; 32]),
+            config,
+        );
+        let value = record(vec![
+            ("text", s("hello")),
+            ("note", s("m")),
+            ("tag", s("t")),
+        ]);
+        node.change(&id, &value).unwrap();
+        let after = own_state(&node, &id);
+        assert_eq!(
+            after.full.state.fields["text"],
+            before.full.state.fields["text"]
+        );
+        for name in ["note", "tag"] {
+            assert_eq!(after.full.state.fields[name].schema, memo_2.fingerprint().0);
+            assert!(after.full.state.fields[name].stamp > before.full.state.state_stamp.unwrap());
+        }
+        assert_eq!(after.description, Some(memo_2.fingerprint().0));
+    }
+
+    #[test]
+    fn a_change_is_not_made_without_two_stamps() {
+        let memo = memo();
+        let mut config = NodeConfig::new(manifest("S", &[]));
+        // A clock so far ahead that no stamp is left (sync.md, section 2.3).
+        config.clock = Box::new(|| UNIX_EPOCH + std::time::Duration::from_millis(1 << 47));
+        let mut node = AxtNode::open(
+            MemoryStore::default(),
+            TestKey::named("node a").seed,
+            EncryptionSeed::new([3; 32]),
+            config,
+        );
+        let id = new_record_id().unwrap();
+        assert_eq!(
+            code(node.create(&id, &memo, &memo_value("one", ""))),
+            Some(ErrorCode::VersionInvalid)
+        );
+        assert!(read_record(node.store(), &id).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_file_carries_the_descriptions_of_the_extension_types_the_app_knows() {
+        let (card, cat, dog) = (
+            card(),
+            extension_type("org.example.CatExtension"),
+            extension_type("org.example.DogExtension"),
+        );
+        let mut sender = open(
+            "node a",
+            manifest("Sender", &[]),
+            vec![card.clone(), cat.clone()],
+        );
+        // The store keeps the description of a type the app wrote with, not a reader.
+        sender
+            .create(
+                &new_record_id().unwrap(),
+                &dog,
+                &record(vec![("text", s("rex"))]),
+            )
+            .unwrap();
+        let reader = open("node b", manifest("Reader", &[]), vec![]);
+        let b = TestKey::named("node b").public;
+        let unknown = [vec![0xc3, 0x01], vec![9; 8], vec![0]].concat();
+        let value = card_value(
+            "tom",
+            vec![
+                ("org.example.CatExtension", extension_data(&cat, "tasso")),
+                ("org.example.DogExtension", extension_data(&dog, "chip")),
+                ("org.example.Unknown", unknown),
+            ],
+        );
+        let prints = |file: &[u8]| -> BTreeSet<[u8; 8]> {
+            reader
+                .inspect(file)
+                .unwrap()
+                .file
+                .schemas
+                .into_keys()
+                .collect()
+        };
+        let id = new_record_id().unwrap();
+
+        // With its extensions, a record brings the descriptions of the types it knows:
+        // from the readers and from the store; the unknown one goes without.
+        let file = sender
+            .write_file(
+                &[OutgoingRecord::new(&id, &card, value.clone()).with_links()],
+                Some(&b),
+                false,
+            )
+            .unwrap();
+        let expected = BTreeSet::from([
+            card.fingerprint().0,
+            cat.fingerprint().0,
+            dog.fingerprint().0,
+        ]);
+        assert_eq!(prints(&file), expected);
+        // An export to the app's own user takes every record whole.
+        let file = sender
+            .write_file(
+                &[OutgoingRecord::new(&id, &card, value.clone())],
+                None,
+                true,
+            )
+            .unwrap();
+        assert_eq!(prints(&file), expected);
+
+        // Without its extensions, the record brings no description of theirs.
+        let file = sender
+            .write_file(&[OutgoingRecord::new(&id, &card, value)], Some(&b), false)
+            .unwrap();
+        assert_eq!(prints(&file), BTreeSet::from([card.fingerprint().0]));
+
+        // A description of another full name than the extension's is not the extension's.
+        let other = card_value(
+            "tom",
+            vec![("org.example.Other", extension_data(&cat, "x"))],
+        );
+        let file = sender
+            .write_file(
+                &[OutgoingRecord::new(&id, &card, other).with_links()],
+                Some(&b),
+                false,
+            )
+            .unwrap();
+        assert_eq!(prints(&file), BTreeSet::from([card.fingerprint().0]));
+    }
+
+    #[test]
+    fn a_description_received_in_a_file_goes_on_with_its_extension() {
+        let (card, cat) = (card(), extension_type("org.example.CatExtension"));
+        let mut a = open(
+            "node a",
+            manifest("A", &[]),
+            vec![card.clone(), cat.clone()],
+        );
+        let mut b = open(
+            "node b",
+            manifest("B", &["org.example.Card"]),
+            vec![card.clone()],
+        );
+        let (b_key, c_key) = (
+            TestKey::named("node b").public,
+            TestKey::named("node c").public,
+        );
+        let value = card_value(
+            "tom",
+            vec![("org.example.CatExtension", extension_data(&cat, "tasso"))],
+        );
+        let file = a
+            .write_file(
+                &[
+                    OutgoingRecord::new(new_record_id().unwrap(), &card, value.clone())
+                        .with_links(),
+                ],
+                Some(&b_key),
+                false,
+            )
+            .unwrap();
+        let held = Held::default();
+        assert_eq!(results(&read(&mut b, &file, true, &held)), ["APPLIED"]);
+
+        // B keeps the description that came in the file and sends it on with the extension.
+        let kept = format!("schema/{}", hex(&cat.fingerprint().0));
+        assert!(b.store().data.contains_key(&kept));
+        let file = b
+            .write_file(
+                &[OutgoingRecord::new(new_record_id().unwrap(), &card, value).with_links()],
+                Some(&c_key),
+                false,
+            )
+            .unwrap();
+        let schemas = b.inspect(&file).unwrap().file.schemas;
+        assert!(schemas.contains_key(&cat.fingerprint().0));
     }
 }

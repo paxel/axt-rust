@@ -1,7 +1,8 @@
 //! One app in one live connection with another app: manifests, offers, answers, record
 //! messages, acknowledgements and errors (AXT `spec/protocol.md`, sections 3 to 9 and 14).
 //!
-//! Internal to the library; only the conformance adapter plays it (`session`).
+//! Internal to the library: the live connection of `connection.rs` runs it, with the
+//! records in the app's store, and the conformance adapter plays it (`session`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -19,7 +20,7 @@ use crate::manifest::{check_manifest, fit};
 use crate::record_decoder::{check_axt_names, decode_record};
 use crate::records::{
     ElementMerge, HeldRecord, Outcome, RecordKind, RecordMessage, RecordPolicy,
-    apply_record_message, checked_record_key, record_key,
+    apply_record_message, checked_record_key, element_merge_of, record_key,
 };
 use crate::schema::Schema;
 use crate::schemas::axt_schema;
@@ -55,10 +56,14 @@ pub(crate) struct AckEntry {
 
 /// A type the other app offers in the current connection.
 struct Current {
+    /// The offer that made it current.
+    offer_id: String,
     type_name: String,
     schema: Schema,
     text: String,
     accepted: bool,
+    /// The offered description.
+    description: TypeDescription,
 }
 
 /// A type the app offered: the offer's id and the other app's answer, once it has one.
@@ -200,7 +205,10 @@ pub(crate) struct LiveApp {
     key: Key,
     manifest: Value,
     readers: BTreeMap<String, String>,
-    user_takes: BTreeSet<String>,
+    /// The types its user takes; `None` when the user answers each offer
+    /// ([`LiveApp::take_waiting`] and [`LiveApp::answer_waiting`]).
+    user_takes: Option<BTreeSet<String>>,
+    policy: RecordPolicy,
     /// The other app's key, the connection key.
     peer: Key,
     receiver: DeviceSetReceiver,
@@ -221,6 +229,16 @@ pub(crate) struct LiveApp {
     offer_types: HashMap<String, BTreeSet<String>>,
     outcomes: HashMap<String, Outcome>,
     errors: Vec<String>,
+
+    // What happened since the connection last looked.
+    /// The offers whose types wait for the user: the offer's id and the types.
+    waiting: Vec<(String, Vec<TypeDescription>)>,
+    /// The descriptions of the other app's types it accepted, for the store to keep.
+    accepted_descriptions: Vec<TypeDescription>,
+    /// The answers of the other app to the app's offers taken: the type, accepted.
+    answered: Vec<(String, bool)>,
+    /// The outcomes of the app's record messages taken: the id, the version, the outcome.
+    acked: Vec<(String, i64, Outcome)>,
 }
 
 impl LiveApp {
@@ -244,11 +262,12 @@ impl LiveApp {
             seed,
             manifest,
             readers,
-            user_takes,
+            user_takes: Some(user_takes),
+            policy: RecordPolicy::default(),
             peer,
             receiver: DeviceSetReceiver {
                 senders: vec![KnownSender {
-                    name: "peer".into(),
+                    name: hex(&peer),
                     current: BTreeSet::from([peer]),
                     ..KnownSender::default()
                 }],
@@ -267,7 +286,151 @@ impl LiveApp {
             offer_types: HashMap::new(),
             outcomes: HashMap::new(),
             errors: Vec::new(),
+            waiting: Vec::new(),
+            accepted_descriptions: Vec::new(),
+            answered: Vec::new(),
+            acked: Vec::new(),
         })
+    }
+
+    /// The app of a live connection: its user answers each offer, its policy treats its
+    /// user's changes, and it knows the senders of `receiver`, the store's, besides the
+    /// other app.
+    pub(crate) fn asking(mut self, policy: RecordPolicy, receiver: DeviceSetReceiver) -> Self {
+        self.user_takes = None;
+        self.policy = policy;
+        let peer_known = receiver.state_of(&self.peer) != KeyState::Unknown;
+        let mut receiver = receiver;
+        if !peer_known {
+            receiver.senders.append(&mut self.receiver.senders);
+        }
+        self.receiver = receiver;
+        self
+    }
+
+    /// The app's own `MANIFEST`, signed.
+    ///
+    /// # Errors
+    ///
+    /// `INVALID_MESSAGE` when it cannot be written.
+    pub(crate) fn manifest_message(&self) -> Result<Vec<u8>, Error> {
+        let schema = axt_schema("axt.Manifest").ok_or_else(|| {
+            Error::axt(
+                ErrorCode::InvalidMessage,
+                "the schema axt.Manifest is missing",
+            )
+        })?;
+        self.send_value(schema, Kind::Manifest, &self.manifest)
+    }
+
+    /// Whether it has a valid `MANIFEST` of the other app in the connection.
+    pub(crate) fn has_peer_manifest(&self) -> bool {
+        self.peer_manifest.is_some()
+    }
+
+    /// The `app_name` of the other app's valid `MANIFEST` in the connection.
+    pub(crate) fn peer_app_name(&self) -> Option<String> {
+        match self.peer_manifest.as_ref()?.field("app_name") {
+            Some(Value::String(name)) => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    /// Sets what the app holds of the other app's record `key` (a record key) before a
+    /// message of it is processed: the held record and the app's current value, as the
+    /// store holds them; `None` for a record it does not hold.
+    pub(crate) fn prime(&mut self, key: &str, held: Option<HeldRecord>, value: Option<Value>) {
+        match held {
+            Some(held) => {
+                self.held.insert(key.to_owned(), held);
+                self.values.insert(key.to_owned(), value);
+            }
+            None => {
+                self.held.remove(key);
+                self.values.remove(key);
+            }
+        }
+    }
+
+    /// What it holds of the record `key` (a record key) after processing a message: the
+    /// held record and the value.
+    pub(crate) fn held_of(&self, key: &str) -> Option<(&HeldRecord, Option<&Value>)> {
+        let held = self.held.get(key)?;
+        Some((held, self.values.get(key).and_then(Option::as_ref)))
+    }
+
+    /// The writer schema of the current offer of `type_name`.
+    pub(crate) fn offered_schema(&self, type_name: &str) -> Option<&Schema> {
+        self.current.get(type_name).map(|c| &c.schema)
+    }
+
+    /// Drops the acknowledgement owed for the last record message processed, whose
+    /// outcome the store did not keep.
+    pub(crate) fn forget_last_ack(&mut self) {
+        self.owed_acks.pop();
+    }
+
+    /// Whether it owes acknowledgements.
+    pub(crate) fn owes_acks(&self) -> bool {
+        !self.owed_acks.is_empty()
+    }
+
+    /// The offers whose types wait for the user since the last call.
+    pub(crate) fn take_waiting(&mut self) -> Vec<(String, Vec<TypeDescription>)> {
+        std::mem::take(&mut self.waiting)
+    }
+
+    /// The descriptions of the other app's types it accepted since the last call.
+    pub(crate) fn take_accepted_descriptions(&mut self) -> Vec<TypeDescription> {
+        std::mem::take(&mut self.accepted_descriptions)
+    }
+
+    /// The answers to the app's offers taken since the last call: the type, accepted.
+    pub(crate) fn take_answered(&mut self) -> Vec<(String, bool)> {
+        std::mem::take(&mut self.answered)
+    }
+
+    /// The outcomes of the app's record messages taken since the last call.
+    pub(crate) fn take_acked(&mut self) -> Vec<(String, i64, Outcome)> {
+        std::mem::take(&mut self.acked)
+    }
+
+    /// The user's answer to the waiting types of the offer `offer_id`: those of
+    /// `accepted` are accepted, every other is declined with `NOT_WANTED`. A type that a
+    /// later offer has made current again, or that is answered already, is skipped.
+    ///
+    /// # Errors
+    ///
+    /// Only when the app fails to write the answer.
+    pub(crate) fn answer_waiting(
+        &mut self,
+        offer_id: &str,
+        accepted: &[&str],
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        let Some(answers) = self.peer_offers.get_mut(offer_id) else {
+            return Ok(Vec::new());
+        };
+        let mut new = Vec::new();
+        for (name, answer) in answers.iter_mut() {
+            let current = self
+                .current
+                .get_mut(name.as_str())
+                .filter(|c| c.offer_id == offer_id);
+            if !answer.is_empty() {
+                continue;
+            }
+            let Some(current) = current else {
+                continue;
+            };
+            let take = accepted.contains(&name.as_str());
+            current.accepted = take;
+            if take {
+                self.accepted_descriptions.push(current.description.clone());
+            }
+            *answer = if take { "ACCEPT" } else { "NOT_WANTED" }.to_owned();
+            new.push((name.clone(), answer.clone()));
+        }
+        self.answer(offer_id, &new)
     }
 
     /// A live message of `kind` with the body `json` of `schema`, signed.
@@ -308,6 +471,57 @@ impl LiveApp {
         fingerprint: Option<[u8; 8]>,
         field: Option<String>,
     ) -> Result<Vec<u8>, Error> {
+        self.error_of_hash(
+            Sha256::digest(message).into(),
+            code,
+            record,
+            fingerprint,
+            field,
+        )
+    }
+
+    /// The `ERROR` with `code` and `field` about `message` of the other app, a record
+    /// message whose outcome the app did not keep.
+    ///
+    /// # Errors
+    ///
+    /// Only when the app fails to write the `ERROR`.
+    pub(crate) fn report(
+        &self,
+        message: &[u8],
+        code: ErrorCode,
+        field: Option<String>,
+    ) -> Result<Vec<u8>, Error> {
+        let record = envelope::decode_message(message)
+            .ok()
+            .and_then(|envelope| envelope.record);
+        self.error(message, code, record.as_ref(), None, field)
+    }
+
+    /// The `TOO_LARGE` about a `MESSAGE` above `envelope.message` whose payload, discarded
+    /// as it arrived, has the SHA-256 `hash` (`spec/transports.md`, section 4.4); `None`
+    /// before the other app's `MANIFEST`, when nothing is reported (section 8.3).
+    ///
+    /// # Errors
+    ///
+    /// Only when the app fails to write the `ERROR`.
+    pub(crate) fn too_large(&self, hash: [u8; 32]) -> Result<Option<Vec<u8>>, Error> {
+        if !self.signed_manifest {
+            return Ok(None);
+        }
+        self.error_of_hash(hash, ErrorCode::TooLarge, None, None, None)
+            .map(Some)
+    }
+
+    /// The `ERROR` about the message of SHA-256 `hash` (section 8).
+    fn error_of_hash(
+        &self,
+        hash: [u8; 32],
+        code: ErrorCode,
+        record: Option<&RecordRef>,
+        fingerprint: Option<[u8; 8]>,
+        field: Option<String>,
+    ) -> Result<Vec<u8>, Error> {
         let record = record
             .filter(|r| r.id.len() <= PROTOCOL_ERROR_RECORD_ID)
             .map(|r| json!({"id": r.id, "version": r.version}));
@@ -317,7 +531,7 @@ impl LiveApp {
             &json!({
                 "to": hex(&self.peer),
                 "code": code.as_str(),
-                "message_hash": hex(&Sha256::digest(message)),
+                "message_hash": hex(&hash),
                 "record": record,
                 "fingerprint": fingerprint.map(|f| hex(&f)),
                 "field": field,
@@ -342,6 +556,7 @@ impl LiveApp {
     }
 
     /// The connection ends; offers end with it (section 4.3).
+    #[cfg(feature = "conformance")]
     pub(crate) fn close_connection(&mut self) {
         self.signed_manifest = false;
         self.peer_manifest = None;
@@ -534,6 +749,7 @@ impl LiveApp {
             parsed.push((name, described));
         }
         let mut answers = Vec::new();
+        let mut waiting = Vec::new();
         for (name, described) in parsed {
             let answer = match &described {
                 None => "DESCRIPTION_INVALID",
@@ -543,18 +759,30 @@ impl LiveApp {
                     "DOES_NOT_FIT"
                 }
                 Some(described) if !self.resolves(&name, described.schema()) => "DOES_NOT_RESOLVE",
-                Some(_) if self.user_takes.contains(&name) => "ACCEPT",
-                Some(_) => "NOT_WANTED",
+                Some(_) => match &self.user_takes {
+                    Some(takes) if takes.contains(&name) => "ACCEPT",
+                    Some(_) => "NOT_WANTED",
+                    // Left for the user's answer.
+                    None => "",
+                },
             };
             match described {
                 Some(described) => {
+                    if answer.is_empty() {
+                        waiting.push(described.clone());
+                    }
+                    if answer == "ACCEPT" {
+                        self.accepted_descriptions.push(described.clone());
+                    }
                     self.current.insert(
                         name.clone(),
                         Current {
+                            offer_id: offer_id.clone(),
                             type_name: name.clone(),
                             schema: described.schema().clone(),
                             text: described.schema_text().to_owned(),
                             accepted: answer == "ACCEPT",
+                            description: described.clone(),
                         },
                     );
                 }
@@ -565,6 +793,9 @@ impl LiveApp {
             answers.push((name, answer.to_owned()));
         }
         let replies = self.answer(&offer_id, &answers)?;
+        if !waiting.is_empty() {
+            self.waiting.push((offer_id.clone(), waiting));
+        }
         self.peer_offers.insert(offer_id, answers);
         Ok(Received {
             replies,
@@ -591,7 +822,7 @@ impl LiveApp {
             .collect();
         let declined: Vec<Json> = answers
             .iter()
-            .filter(|(_, a)| a != "ACCEPT")
+            .filter(|(_, a)| a != "ACCEPT" && !a.is_empty())
             .map(|(name, reason)| json!({"type": name, "reason": reason}))
             .collect();
         let mut replies = Vec::new();
@@ -651,6 +882,7 @@ impl LiveApp {
                 .get_mut(&name)
                 .filter(|own| own.offer_id == offer_id && own.answer.is_none())
             {
+                self.answered.push((name.clone(), answer == "ACCEPT"));
                 own.answer = Some(answer);
             }
         }
@@ -692,12 +924,17 @@ impl LiveApp {
                 return Err(reject(ErrorCode::InvalidMessage));
             }
             let outcome = outcome_of(outcome).ok_or_else(|| reject(ErrorCode::InvalidMessage))?;
-            taken.push((slot(&key, version), outcome));
+            taken.push((
+                slot(&key, version),
+                outcome,
+                text(entry, "id")?.to_owned(),
+                version,
+            ));
         }
         if records.is_empty() || records.len() > PROTOCOL_ACK_RECORDS {
             return Err(reject(ErrorCode::InvalidMessage));
         }
-        for (slot, outcome) in taken {
+        for (slot, outcome, id, version) in taken {
             let had = self.outcomes.get(&slot).copied();
             let stands = match had {
                 None | Some(Outcome::Duplicate) => false,
@@ -707,6 +944,7 @@ impl LiveApp {
             };
             if !stands {
                 self.outcomes.insert(slot, outcome);
+                self.acked.push((id, version, outcome));
             }
         }
         Ok(Received::default())
@@ -734,7 +972,7 @@ impl LiveApp {
     }
 
     /// Whether the app accepted any type of the current offers.
-    fn accepted_any(&self) -> bool {
+    pub(crate) fn accepted_any(&self) -> bool {
         self.current.values().any(|c| c.accepted)
     }
 
@@ -800,6 +1038,7 @@ impl LiveApp {
             }
         }
         let newer = held.as_ref().is_none_or(|h| record.version > h.version);
+        let mut elements = ElementMerge::default();
         let value = match &writer {
             Some((type_name, writer)) if newer => {
                 let reader = self
@@ -808,10 +1047,21 @@ impl LiveApp {
                     .map(|text| Schema::parse(text))
                     .transpose()
                     .map_err(reject_with)?;
-                Some(
-                    decode_record(writer, reader.as_ref(), &envelope.body, true)
-                        .map_err(reject_with)?,
-                )
+                let value = decode_record(writer, reader.as_ref(), &envelope.body, true)
+                    .map_err(reject_with)?;
+                // Lists merged per element, as a file's records are (records.md, 6.2).
+                let readers = self
+                    .readers
+                    .iter()
+                    .map(|(name, text)| Ok((name.clone(), Schema::parse(text)?)))
+                    .collect::<Result<HashMap<_, _>, Error>>()
+                    .map_err(reject_with)?;
+                elements = element_merge_of(
+                    reader.as_ref().unwrap_or(writer),
+                    self.current.values().map(|c| &c.schema),
+                    readers,
+                );
+                Some(value)
             }
             // A DATA that is not newer is a duplicate or stale without being decoded;
             // the version rule settles it before it looks at the value.
@@ -831,8 +1081,8 @@ impl LiveApp {
                 type_name: writer.as_ref().map(|(name, _)| name.as_str()),
                 value: value.as_ref(),
             },
-            &RecordPolicy::default(),
-            &ElementMerge::default(),
+            &self.policy,
+            &elements,
         )
         .map_err(reject_with)?;
         self.owed_acks.push(AckEntry {
@@ -937,6 +1187,25 @@ impl LiveApp {
         self.send_value(schema, Kind::Offer, &body)
     }
 
+    /// The descriptions of `extensions`, extension types of the records it is about to
+    /// send, that it offers the other app (`spec/fields.md`, section 12.2): those whose
+    /// type fits the other app's manifest (`spec/protocol.md`, section 4.2) and that it
+    /// has not offered in the connection, since a later offer of a type would end the
+    /// earlier one (section 4.3).
+    pub(crate) fn extensions_to_offer(
+        &self,
+        extensions: Vec<TypeDescription>,
+    ) -> Vec<TypeDescription> {
+        let Some(manifest) = &self.peer_manifest else {
+            return Vec::new();
+        };
+        extensions
+            .into_iter()
+            .filter(|d| !self.own_offers.contains_key(d.name()))
+            .filter(|d| fit(manifest, d.schema_text(), &[]).is_ok_and(|f| f.fits))
+            .collect()
+    }
+
     /// Whether it has an accepted offer of `type_name`.
     pub(crate) fn accepted(&self, type_name: &str) -> bool {
         self.own_offers
@@ -945,11 +1214,13 @@ impl LiveApp {
     }
 
     /// The outcome it holds for its record message `id` and `version`.
+    #[cfg(feature = "conformance")]
     pub(crate) fn outcome_of(&self, id: &str, version: i64) -> Option<Outcome> {
         record_key(id).and_then(|key| self.outcomes.get(&slot(&key, version)).copied())
     }
 
     /// What it holds of the other app's record `id`.
+    #[cfg(feature = "conformance")]
     pub(crate) fn record(&self, id: &str) -> Option<&HeldRecord> {
         record_key(id).and_then(|key| self.held.get(&key))
     }
@@ -1133,6 +1404,30 @@ mod tests {
             TestKey::named("live b"),
             TestKey::named("live c"),
         )
+    }
+
+    #[test]
+    fn it_offers_the_extension_types_that_fit_and_that_it_has_not_offered() {
+        use crate::node::tests::extension_type;
+        let (a, b, _) = keys();
+        let mut app = app_of(&a, &b, &[], &[]);
+        // The other app's manifest takes Memo, not Dog.
+        let (memo, dog) = (
+            extension_type("org.example.Memo"),
+            extension_type("org.example.Dog"),
+        );
+        let names = |found: Vec<TypeDescription>| -> Vec<String> {
+            found.iter().map(|d| d.name().to_owned()).collect()
+        };
+        assert!(names(app.extensions_to_offer(vec![memo.clone()])).is_empty());
+        let manifest = signed(&b, Kind::Manifest, manifest_body("b"), None);
+        app.receive(&manifest).unwrap();
+        assert_eq!(
+            names(app.extensions_to_offer(vec![memo.clone(), dog])),
+            ["org.example.Memo"]
+        );
+        app.offer(OFFER_ID, &[(memo.datum().clone(), 0)]).unwrap();
+        assert!(app.extensions_to_offer(vec![memo]).is_empty());
     }
 
     #[test]

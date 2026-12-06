@@ -8,10 +8,10 @@ extern crate self as axt_protocol;
 
 mod avro;
 mod bricks;
+pub mod connection;
 mod container;
 mod device_sets;
 mod ed25519;
-#[cfg(feature = "conformance")]
 mod element_parts;
 pub mod envelope;
 pub mod error;
@@ -25,12 +25,13 @@ mod iregexp;
 pub mod keys;
 mod limits;
 mod links;
-#[cfg(feature = "conformance")]
 mod live_session;
+mod local;
 mod manifest;
 mod node;
 #[cfg(feature = "conformance")]
 mod proposals;
+mod qr;
 mod record_decoder;
 mod records;
 mod relation_index;
@@ -39,8 +40,12 @@ pub mod schemas;
 mod sealing;
 #[cfg(feature = "conformance")]
 mod shares;
+mod shown;
+mod siblings;
 mod signing;
+mod sync;
 mod time_values;
+mod tls;
 pub mod type_description;
 pub mod value;
 #[cfg(feature = "conformance")]
@@ -50,6 +55,7 @@ mod zone_rules;
 #[doc(hidden)]
 pub mod conformance;
 
+pub use connection::{Callbacks, Connection, ConnectionEvent, Listener};
 pub use envelope::{
     Envelope, Kind, MAX_MESSAGE_BYTES, RecordRef, decode_body, decode_message, encode_message,
 };
@@ -58,8 +64,9 @@ pub use file_reader::{FileRecordResult, RecordResult};
 pub use keys::{EncryptionSeed, SigningSeed};
 pub use node::{
     AxtNode, Clock, FilePreview, FileResult, Link, NodeConfig, OutgoingRecord, RecordAddress,
-    RecordChange, Store, new_record_id,
+    RecordChange, RecordChangeKind, Store, new_record_id,
 };
+pub use qr::{QrLocal, QrPayload, QrRelay};
 pub use records::{DeleteWithLocalChanges, LocalChanges, Outcome, RecordPolicy};
 pub use schema::{Fingerprint, Schema};
 pub use type_description::TypeDescription;

@@ -159,6 +159,12 @@ impl Schema {
         avro::record_names(&self.avro)
     }
 
+    /// The names of the fields of this record schema, in their order; none for another
+    /// schema.
+    pub(crate) fn field_names(&self) -> Vec<String> {
+        avro::field_names(&self.avro)
+    }
+
     /// The plan that reads data of this schema, as the writer, as `reader` (Avro 1.12
     /// schema resolution); the text says why the two do not resolve.
     pub(crate) fn resolution(&self, reader: &Schema) -> Result<avro::Resolution, String> {
@@ -177,7 +183,6 @@ impl Schema {
     }
 
     /// The schema of a type parsed by [`avro::parse`], with its canonical form.
-    #[cfg(feature = "conformance")]
     fn of_avro(avro: apache_avro::Schema) -> Result<Self, String> {
         let canonical_form = avro::canonical_form(&avro)?;
         let fingerprint = Fingerprint::of(canonical_form.as_bytes());
@@ -190,7 +195,6 @@ impl Schema {
 
     /// The schema of the field `name` of this record schema, standing on its own; `None`
     /// for another schema or a record without that field.
-    #[cfg(feature = "conformance")]
     pub(crate) fn field_schema(&self, name: &str) -> Option<Self> {
         // A parsed schema's names always resolve.
         avro::field_schema(&self.avro, name)
@@ -201,7 +205,6 @@ impl Schema {
 
     /// The schema of the items of this array schema, standing on its own; `None` for
     /// another schema.
-    #[cfg(feature = "conformance")]
     pub(crate) fn items_schema(&self) -> Option<Self> {
         avro::items_schema(&self.avro)
             .ok()
@@ -210,9 +213,14 @@ impl Schema {
     }
 
     /// The full name of this record schema; `None` for another schema.
-    #[cfg(feature = "conformance")]
     pub(crate) fn record_name(&self) -> Option<String> {
         self.record_names().map(|(name, _)| name)
+    }
+
+    /// The number of bytes of the one datum of this schema at the start of `bytes`; `None`
+    /// where no datum begins there.
+    pub(crate) fn datum_length(&self, bytes: &[u8]) -> Option<usize> {
+        avro::datum_length(&self.avro, bytes).ok()
     }
 
     /// The single-object encoding of `value` as a datum of this schema.

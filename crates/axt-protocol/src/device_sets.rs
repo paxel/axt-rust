@@ -136,7 +136,7 @@ impl ChangeResult {
 }
 
 /// The state of a record a receiver keeps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum RecordState {
     /// The record is there.
     There,
@@ -145,7 +145,7 @@ pub(crate) enum RecordState {
 }
 
 /// What a receiver keeps of one record: its version and its state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct KeptRecord {
     /// The record's version.
     pub(crate) version: i64,
@@ -154,7 +154,7 @@ pub(crate) struct KeptRecord {
 }
 
 /// A sender a receiver knows: its keys and its records.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct KnownSender {
     /// The name by which the receiver shows the sender.
     pub(crate) name: String,
@@ -168,7 +168,7 @@ pub(crate) struct KnownSender {
 
 impl KnownSender {
     /// Whether the sender has only one key, current and not removed.
-    fn has_one_key(&self) -> bool {
+    pub(crate) fn has_one_key(&self) -> bool {
         self.current.len() == 1 && self.removed.is_empty()
     }
 
@@ -206,7 +206,7 @@ impl KeyState {
 
 /// The outcome of a message tried by the table: one of the results, or kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Try {
+pub(crate) enum Try {
     Applied,
     Ignored,
     Rejected,
@@ -360,14 +360,17 @@ impl DeviceSetReceiver {
 
     /// Steps 3 and 4 for a message whose signature and device verified.
     fn table(&mut self, change: &DeviceChange) -> Try {
-        let signer = change.signer;
-        let device = change.device;
+        self.place(change.is_add(), change.signer, change.device)
+    }
+
+    /// Steps 3 and 4 for an addition (`add`) or a removal by `signer` of `device`.
+    pub(crate) fn place(&mut self, add: bool, signer: Key, device: Key) -> Try {
         if self.refused.contains(&signer) {
             return Try::Refused;
         }
         let Some(own) = self.sender_of(&signer) else {
             // Step 3: an unknown signer is placed by the known device it adds.
-            let vouching = if change.is_add() {
+            let vouching = if add {
                 self.sender_of(&device).filter(|i| {
                     self.senders
                         .get(*i)
@@ -389,7 +392,7 @@ impl DeviceSetReceiver {
         };
         let signer_current = own_sender.current.contains(&signer);
         if own_sender.current.contains(&device) {
-            if change.is_add() {
+            if add {
                 return Try::Ignored;
             }
             if !signer_current {
@@ -402,7 +405,7 @@ impl DeviceSetReceiver {
         if own_sender.removed.contains(&device) {
             return Try::Ignored;
         }
-        if !change.is_add() {
+        if !add {
             return if signer_current {
                 Try::KeptRemoval
             } else {
@@ -473,7 +476,6 @@ impl DeviceSetReceiver {
 
 /// What a member does with a `DEVICE_JOIN` (section 5.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(any(test, feature = "conformance"))]
 pub(crate) enum JoinAction {
     /// Ask its user whether to add the device.
     Ask,
@@ -484,7 +486,6 @@ pub(crate) enum JoinAction {
 }
 
 /// The set of a member, as a `DEVICE_JOIN` is answered by it.
-#[cfg(any(test, feature = "conformance"))]
 pub(crate) struct Member<'a> {
     /// The member's own key.
     pub(crate) key: &'a Key,
@@ -503,7 +504,6 @@ pub(crate) struct Member<'a> {
 /// [`ErrorCode::SignatureInvalid`] for a message whose signature does not verify, and
 /// [`ErrorCode::DeviceRejected`] for a proof that does not verify or a removed key of the
 /// set.
-#[cfg(any(test, feature = "conformance"))]
 pub(crate) fn answer_device_join(
     message: &[u8],
     member: &Member<'_>,
@@ -545,9 +545,26 @@ pub(crate) fn answer_device_join(
     Ok(JoinAction::Ask)
 }
 
+/// The `sender` and the `proof` of the `DEVICE_JOIN` `message`.
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidMessage`] for a message of another kind or with a broken body,
+/// and the errors of [`decode_message`].
+pub(crate) fn join_proof(message: &[u8]) -> Result<(Key, [u8; 64]), Error> {
+    let envelope = decode_message(message)?;
+    if envelope.kind != Kind::DeviceJoin {
+        return Err(Error::axt(
+            ErrorCode::InvalidMessage,
+            format!("{} is no DEVICE_JOIN", envelope.kind.symbol()),
+        ));
+    }
+    let body = decode_body(Kind::DeviceJoin, &envelope.body)?;
+    Ok((envelope.sender, fixed_field(&body, "proof")?))
+}
+
 /// Whether a new device with the key `device` takes `chain`, the answer to its
 /// `DEVICE_JOIN` to `member` (section 5.2, step 5).
-#[cfg(any(test, feature = "conformance"))]
 pub(crate) fn takes_join_chain(chain: &[Vec<u8>], member: &Key, device: &Key) -> bool {
     let mut added = false;
     for message in chain {

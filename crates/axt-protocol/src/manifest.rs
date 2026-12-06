@@ -107,7 +107,7 @@ fn is_full_name(name: &str) -> bool {
 /// Whether `url` is an absolute URL (RFC 3986) with the scheme `https` and a host, of up
 /// to `max` bytes, without spaces or control characters; for a `base` URL, also without
 /// user information, query or fragment, and with a path that ends with `/`.
-fn is_https_url(url: Option<&Value>, max: usize, base: bool) -> bool {
+pub(crate) fn is_https_url(url: Option<&Value>, max: usize, base: bool) -> bool {
     let Some(Value::String(url)) = url else {
         return false;
     };
