@@ -59,11 +59,6 @@ pub(super) fn part_of(name: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// Whether `name` is that of an element part.
-pub(super) fn is_element(name: &str) -> bool {
-    name.matches('/').count() == 1
-}
-
 /// Whether `name` is that of a part within an extension.
 pub(super) fn is_within(name: &str) -> bool {
     name.matches('/').count() == 2

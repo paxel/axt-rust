@@ -11,10 +11,14 @@ use crate::error::Error;
 use crate::schema::Schema;
 use crate::schemas::axt_schema;
 use crate::sync::SchemaPrint;
-use crate::value::{Value, hex};
+use crate::value::hex;
 
 use super::wire::{self, body_json, message, read_body, sha, uuid_key};
 use super::{Day, Device, Full, Hash, Held, Id, Kept, Part, Ref, parts};
+
+/// A kept `PROPOSAL`: the message, the record of the set, the day the device took it,
+/// and whether it showed it.
+pub(crate) type KeptProposal = (Vec<u8>, Id, Day, bool);
 
 /// The sender's layer of a received record and its kept message (sections 17.1 and 20.1).
 #[derive(Debug, Clone)]
@@ -61,11 +65,11 @@ pub(crate) struct Sender {
     pub(crate) known_by: Option<BTreeSet<Key>>,
     /// The `PROPOSAL` messages of the sender that the device keeps, by proposal id: the
     /// message, the record of the set, the day it took it, whether it showed it.
-    pub(crate) proposals: BTreeMap<Id, (Vec<u8>, Id, Day, bool)>,
+    pub(crate) proposals: BTreeMap<Id, KeptProposal>,
 }
 
 impl Sender {
-    fn new(first: Key) -> Self {
+    pub(super) fn new(first: Key) -> Self {
         Self {
             first,
             ..Self::default()
@@ -601,36 +605,4 @@ pub(super) fn keep_record(
         },
     );
     sender.ids.entry(key).or_insert_with(|| rec.id.clone());
-}
-
-impl Device {
-    /// Steps 4 to 16 of section 18.3: a `FORWARD` of a sibling.
-    pub(super) fn on_forward(
-        &mut self,
-        _sender: &Key,
-        _rec: &envelope::RecordRef,
-        _d: &Value,
-    ) -> Result<super::Receipt, super::Fault> {
-        Err(super::reject(
-            crate::error::ErrorCode::NotAccepted,
-            "TODO forwards",
-        ))
-    }
-
-    /// A `PROPOSAL` or `PROPOSAL_REPLY` of a sibling.
-    pub(super) fn proposal_of_sibling(
-        &mut self,
-        _kind: Kind,
-        _rec: &envelope::RecordRef,
-        _body: &[u8],
-    ) -> Result<super::Receipt, super::Fault> {
-        Err(super::reject(
-            crate::error::ErrorCode::NotAccepted,
-            "TODO proposals",
-        ))
-    }
-
-    pub(super) fn layer_moved(&mut self, _r: (u64, Id)) {}
-
-    pub(super) fn later_ack(&mut self, _r: (u64, Id)) {}
 }

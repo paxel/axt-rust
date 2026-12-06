@@ -168,7 +168,7 @@ pub(crate) struct KnownSender {
 
 impl KnownSender {
     /// Whether the sender has only one key, current and not removed.
-    fn has_one_key(&self) -> bool {
+    pub(crate) fn has_one_key(&self) -> bool {
         self.current.len() == 1 && self.removed.is_empty()
     }
 
@@ -206,7 +206,7 @@ impl KeyState {
 
 /// The outcome of a message tried by the table: one of the results, or kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Try {
+pub(crate) enum Try {
     Applied,
     Ignored,
     Rejected,
@@ -360,14 +360,17 @@ impl DeviceSetReceiver {
 
     /// Steps 3 and 4 for a message whose signature and device verified.
     fn table(&mut self, change: &DeviceChange) -> Try {
-        let signer = change.signer;
-        let device = change.device;
+        self.place(change.is_add(), change.signer, change.device)
+    }
+
+    /// Steps 3 and 4 for an addition (`add`) or a removal by `signer` of `device`.
+    pub(crate) fn place(&mut self, add: bool, signer: Key, device: Key) -> Try {
         if self.refused.contains(&signer) {
             return Try::Refused;
         }
         let Some(own) = self.sender_of(&signer) else {
             // Step 3: an unknown signer is placed by the known device it adds.
-            let vouching = if change.is_add() {
+            let vouching = if add {
                 self.sender_of(&device).filter(|i| {
                     self.senders
                         .get(*i)
@@ -389,7 +392,7 @@ impl DeviceSetReceiver {
         };
         let signer_current = own_sender.current.contains(&signer);
         if own_sender.current.contains(&device) {
-            if change.is_add() {
+            if add {
                 return Try::Ignored;
             }
             if !signer_current {
@@ -402,7 +405,7 @@ impl DeviceSetReceiver {
         if own_sender.removed.contains(&device) {
             return Try::Ignored;
         }
-        if !change.is_add() {
+        if !add {
             return if signer_current {
                 Try::KeptRemoval
             } else {

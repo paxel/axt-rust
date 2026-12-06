@@ -9,7 +9,9 @@
 //! gives back the messages it sends. Internal to the library; only the conformance
 //! adapter plays it so far (`siblings`), until the live connection drives it.
 
+mod others;
 mod parts;
+mod proposals;
 mod senders;
 mod wire;
 
@@ -37,6 +39,7 @@ use crate::sync::{self, Action, FieldState, Removal, SchemaPrint, Stamping, Stat
 use crate::type_description::TypeDescription;
 use crate::value::{Value, hex};
 
+pub(crate) use others::{LayerAction, Taken};
 use senders::Sender;
 pub(crate) use senders::{KeptInput, KnownInput, LayerInput};
 use wire::{body, body_json, message, read_body, sha, uuid_key};
@@ -106,7 +109,6 @@ impl Full {
 /// The result of a merge on one device (section 4.4).
 struct DeviceMerge {
     full: Full,
-    took: bool,
     highest: i64,
     sibling_stamp: Option<i64>,
     to_pass: Option<i64>,
@@ -146,7 +148,6 @@ fn device_merge(
             },
             keep,
         },
-        took: own.is_none() || took,
         highest: after.highest,
         sibling_stamp: after.sibling_stamp,
         to_pass: after.to_pass,
@@ -393,7 +394,7 @@ impl Reject {
 
 /// Why a step does not go on: a rejected message, or a failure of the device itself.
 #[derive(Debug)]
-enum Fault {
+pub(crate) enum Fault {
     Reject(Reject),
     Fail(Error),
 }
@@ -442,6 +443,43 @@ static EXAMPLE_DESCRIPTIONS: LazyLock<HashMap<String, Value>> = LazyLock::new(||
     .map(|d| (d.schema_text().to_owned(), d.datum().clone()))
     .collect()
 });
+
+/// The schemas of the example types by their fingerprints, which a device holds to show
+/// a received record.
+static EXAMPLE_SCHEMAS: LazyLock<BTreeMap<SchemaPrint, String>> = LazyLock::new(|| {
+    EXAMPLE_DESCRIPTIONS
+        .keys()
+        .filter_map(|text| Some((Schema::parse(text).ok()?.fingerprint().0, text.clone())))
+        .collect()
+});
+
+/// Whether merging `other` into `own` takes something (section 4.4).
+fn takes(own: &Full, other: &Full) -> bool {
+    sync::merge(Some(&own.state), &other.state).took()
+        || other
+            .keep
+            .is_some_and(|theirs| own.keep.is_none_or(|mine| theirs.later_than(&mine)))
+}
+
+/// A state in the form of `spec/conformance.md`, section 5.14, with its keep for an
+/// owner's layer.
+pub(crate) fn state_json(full: &Full, layer: bool) -> serde_json::Value {
+    let mut json = full.state.to_json(true);
+    if layer && let Some(object) = json.as_object_mut() {
+        object.insert(
+            "keep".into(),
+            full.keep.map_or(serde_json::Value::Null, |k| {
+                json!({
+                    "stamp": k.stamp.to_string(),
+                    "device": hex(&k.device),
+                    "version": k.version.to_string(),
+                    "given_up": k.given_up,
+                })
+            }),
+        );
+    }
+    json
+}
 
 /// What a step of the device gives back: the messages it sends.
 pub(crate) type Sent = Vec<Vec<u8>>;
@@ -625,9 +663,10 @@ impl Device {
         device
     }
 
-    /// The device's own key.
-    pub(crate) fn key(&self) -> Key {
-        self.key
+    /// A sender the user forgot before the device begins: its first key, its current
+    /// and its removed keys.
+    pub(crate) fn forgot(&mut self, origin: Key, current: Vec<Key>, removed: Vec<Key>) {
+        self.forgotten.push((origin, current, removed));
     }
 
     /// The clock and the random parts of the stamps the device takes in this step.
@@ -1993,14 +2032,7 @@ impl Device {
         let held = self.held(r).cloned();
         let own = held.as_ref().map(|h| &h.full);
         let before = parts_of(held.as_ref());
-        let took = own.is_none_or(|o| {
-            let merged = sync::merge(Some(&o.state), &other.full.state);
-            merged.took()
-                || other
-                    .full
-                    .keep
-                    .is_some_and(|theirs| o.keep.is_none_or(|mine| theirs.later_than(&mine)))
-        });
+        let took = own.is_none_or(|o| takes(o, &other.full));
         let r0 = if took { self.draw() } else { 0 };
         let done = device_merge(
             own,

@@ -12,8 +12,8 @@ use super::{
 use crate::device_sets::Key;
 use crate::keys::SigningSeed;
 use crate::siblings::{
-    Device, DeviceInput, Full, Held, KeptInput, KnownInput, LayerInput, OnDelete, RecordInput,
-    RecordView,
+    Device, DeviceInput, Full, Held, KeptInput, KnownInput, LayerAction, LayerInput, OnDelete,
+    RecordInput, RecordView, Taken,
 };
 use crate::sync::Action;
 use crate::type_description::TypeDescription;
@@ -232,6 +232,44 @@ fn device_of(v: &Map<String, Json>) -> Result<Device, Failure> {
     for record in list(v, "records") {
         device.hold(record_input(record)?);
     }
+    for f in list(v, "forgotten") {
+        let f = f
+            .as_object()
+            .ok_or_else(|| Failure::BadRequest("a forgotten sender is no object".into()))?;
+        device.forgot(
+            key(f.get("origin").unwrap_or(&Json::Null))?,
+            key_list(f, "current")?,
+            key_list(f, "removed")?,
+        );
+    }
+    let mut shares = Vec::new();
+    if let Some(Json::Object(of)) = v.get("shares") {
+        for (id, senders) in of {
+            for k in senders.as_array().map_or(&[][..], Vec::as_slice) {
+                shares.push((id.clone(), key(k)?));
+            }
+        }
+    }
+    let mut stopped = Vec::new();
+    for st in list(v, "stopped") {
+        let st = st
+            .as_object()
+            .ok_or_else(|| Failure::BadRequest("a stop is no object".into()))?;
+        let id = st.get("id").and_then(Json::as_str).map(str::to_owned);
+        stopped.push((key(st.get("sender").unwrap_or(&Json::Null))?, id));
+    }
+    let mut answers = Vec::new();
+    for a in list(v, "answers") {
+        let a = a
+            .as_object()
+            .ok_or_else(|| Failure::BadRequest("an answer is no object".into()))?;
+        answers.push((
+            key(a.get("sender").unwrap_or(&Json::Null))?,
+            string(a, "proposal_id")?.to_owned(),
+            string(a, "answer")?.to_owned(),
+        ));
+    }
+    device.begin_shares(&shares, &stopped, &answers);
     Ok(device)
 }
 
@@ -256,6 +294,40 @@ fn user_change(device: &mut Device, c: &Map<String, Json>) -> Result<Json, Failu
         action,
         sized(c, "schema")?,
     )?;
+    Ok(json!({"made": made, "sent": messages(&sent)}))
+}
+
+/// A change of the user to the owner's layer of a received record.
+fn layer_change(device: &mut Device, c: &Map<String, Json>) -> Result<Json, Failure> {
+    let values = object(c, "values").ok();
+    let action = match string(c, "action")? {
+        "set" => LayerAction::Set(
+            values
+                .into_iter()
+                .flatten()
+                .map(|(name, v)| Ok((name.clone(), bytes(Some(v))?)))
+                .collect::<Result<_, Failure>>()?,
+        ),
+        "discard" => LayerAction::Discard(
+            values
+                .into_iter()
+                .flatten()
+                .map(|(n, _)| n.clone())
+                .collect(),
+        ),
+        "delete" => LayerAction::Delete,
+        "take_back" => LayerAction::TakeBack,
+        "keep" => LayerAction::Keep,
+        "give_up" => LayerAction::GiveUp,
+        other => return Err(Failure::BadRequest(format!("no action {other}"))),
+    };
+    let (made, sent) = device
+        .layer_change(
+            &key(c.get("sender").unwrap_or(&Json::Null))?,
+            string(c, "id")?,
+            &action,
+        )
+        .map_err(|e| Failure::BadRequest(format!("{e:?}")))?;
     Ok(json!({"made": made, "sent": messages(&sent)}))
 }
 
@@ -318,11 +390,68 @@ fn play(device: &mut Device, step: &Map<String, Json>) -> Result<Json, Failure> 
         json!({"outcome": receipt.outcome, "sent": messages(&receipt.sent)})
     } else if let Some(Json::Object(c)) = step.get("change") {
         if c.contains_key("sender") {
-            return Err(Failure::BadRequest(
-                "a change of a layer is not played yet".into(),
-            ));
+            layer_change(device, c)?
+        } else {
+            user_change(device, c)?
         }
-        user_change(device, c)?
+    } else if let Some(m) = step.get("take") {
+        let text = step.get("schema").and_then(Json::as_str);
+        let (taken, sent) = device
+            .take(&bytes(Some(m))?, text, flag(step, "file"))
+            .map_err(|e| Failure::BadRequest(format!("a take the device refuses: {e:?}")))?;
+        let mut answer = match taken {
+            Taken::Kept(taken) => json!({"taken": taken}),
+            Taken::Record {
+                outcome,
+                kept_fields,
+            } => json!({"outcome": outcome, "kept_fields": kept_fields}),
+        };
+        if let Some(object) = answer.as_object_mut() {
+            object.insert("sent".into(), json!(messages(&sent)));
+        }
+        answer
+    } else if let Some(k) = step.get("forget") {
+        json!({"sent": messages(&device.forget(&key(k)?))})
+    } else if let Some(Json::Object(a)) = step.get("answer") {
+        let (made, sent) = device
+            .answer_proposal(
+                &key(a.get("sender").unwrap_or(&Json::Null))?,
+                string(a, "proposal_id")?,
+                string(a, "answer")?,
+            )
+            .map_err(|e| Failure::BadRequest(format!("{e:?}")))?;
+        json!({"made": made, "sent": messages(&sent)})
+    } else if let Some(Json::Object(a)) = step.get("answered") {
+        let sent = device
+            .answered_proposal(
+                &key(a.get("sender").unwrap_or(&Json::Null))?,
+                string(a, "proposal_id")?,
+                string(a, "answer")?,
+            )
+            .map_err(|e| Failure::BadRequest(format!("{e:?}")))?;
+        json!({"sent": messages(&sent)})
+    } else if let Some(Json::Object(a)) = step.get("stop") {
+        let sent = device
+            .stop(
+                &key(a.get("sender").unwrap_or(&Json::Null))?,
+                a.get("id").and_then(Json::as_str),
+            )
+            .map_err(|e| Failure::BadRequest(format!("{e:?}")))?;
+        json!({"sent": messages(&sent)})
+    } else if let Some(Json::Object(a)) = step.get("share") {
+        let sent = device
+            .share(
+                string(a, "id")?,
+                &key(a.get("sender").unwrap_or(&Json::Null))?,
+                flag(a, "shared"),
+            )
+            .map_err(|e| Failure::BadRequest(format!("{e:?}")))?;
+        json!({"sent": messages(&sent)})
+    } else if let Some(k) = step.get("proposals") {
+        return Ok(device.query_proposals(&key(k)?));
+    } else if let (Some(k), true) = (step.get("sender"), step.contains_key("query")) {
+        let rid = step.get("query").and_then(Json::as_str);
+        return Ok(device.query_received(&key(k)?, rid));
     } else if let Some(m) = step.get("file_record") {
         let (taken, sent) = device.file_record(&bytes(Some(m))?, string(step, "schema")?)?;
         json!({"taken": taken, "sent": messages(&sent)})
@@ -389,6 +518,7 @@ fn play(device: &mut Device, step: &Map<String, Json>) -> Result<Json, Failure> 
     } else {
         return Err(Failure::BadRequest("a step that is not played yet".into()));
     };
+    device.tidy_proposals();
     let passed: Vec<Json> = device
         .take_passed()
         .into_iter()

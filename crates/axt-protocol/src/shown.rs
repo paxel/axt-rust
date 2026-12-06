@@ -364,7 +364,11 @@ fn element_within(
 /// The extension `item` with the values of the parts `on_top` in the place of their
 /// fields, encoded with the device's own schema of the extension's type; `None` for an
 /// extension of a type the device does not know.
-fn within_extension(item: &[u8], on_top: &[(&str, &FieldState)], held: &Held) -> Option<Vec<u8>> {
+pub(crate) fn within_extension(
+    item: &[u8],
+    on_top: &[(&str, &FieldState)],
+    held: &Held,
+) -> Option<Vec<u8>> {
     let extension_schema = axt_schema("axt.Extension")?;
     let extension = extension_schema.decode_datum(item).ok()?;
     let (Some(Value::String(name)), Some(Value::Bytes(data))) =
