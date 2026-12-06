@@ -630,7 +630,9 @@ impl<S: Store> AxtNode<S> {
 
     /// The app's user creates the record `id` of `type_description` with `value`: the
     /// library stamps every field and takes the record's state stamp, its version toward
-    /// other apps (`spec/sync.md`, sections 3.5 and 5.1).
+    /// other apps (`spec/sync.md`, sections 3.5 and 5.1). Like every change of its user,
+    /// it goes to the other devices of the app's own set with a live connection now, and
+    /// to the others in their next one.
     ///
     /// # Errors
     ///

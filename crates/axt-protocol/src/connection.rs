@@ -8,6 +8,14 @@
 //! [`Connection::next_event`] and answers with the methods of the connection, from any
 //! thread.
 //!
+//! A connection to another current device of the app's own set runs the exchange of the
+//! set instead (`spec/sync.md`, sections 7 to 13): the devices offer and accept each
+//! other's schemas themselves, and send each other the changes of the set's records,
+//! which reach the app through [`Callbacks::on_record`] as the changes of its own
+//! records. A change of the app's user that [`AxtNode::create`], [`AxtNode::change`],
+//! [`AxtNode::delete`] or [`AxtNode::undelete`] reports goes to every device of the set
+//! with an open connection, and to the others when they next connect.
+//!
 //! The thread locks the node while it processes a message of the other app, and runs
 //! the app's [`Callbacks`] then, inside the transaction of the store; the node is never
 //! locked while the thread waits for the network. A method of a connection that needs
@@ -60,7 +68,8 @@ pub struct Callbacks<S> {
     pub on_record: OnRecord<S>,
     /// Gives the app's current value of a received record by its sender's name and its
     /// id in lower case, or `None` for one its user deleted. Its errors count as those
-    /// of `on_record`.
+    /// of `on_record`. A connection to another device of the app's own set does not ask
+    /// it: the library holds the state of the set's records itself.
     pub current_value: CurrentValue<S>,
 }
 
