@@ -387,6 +387,10 @@ impl<S: Store> AxtNode<S> {
     /// [`RecordChange::id`] is the id as the sender wrote it), or `None` for one its user
     /// deleted, by which the library finds its user's own changes.
     ///
+    /// A file whose sender is the app's own key holds records of the app's own set,
+    /// which are never kept as records of a sender: each is [`RecordResult::Ignored`],
+    /// and nothing of the file is applied.
+    ///
     /// # Errors
     ///
     /// The error of `on_record` or `current_value`, or [`Error::Store`] when the store
@@ -409,6 +413,26 @@ impl<S: Store> AxtNode<S> {
         } = self;
         store.transaction(|store| {
             let file = &preview.file;
+            if file.sender == *public_key {
+                // A file of the app's own set: its records are records of the set, never
+                // records received from a sender, and the library does not take them
+                // (`spec/sync.md`, section 13.4).
+                return Ok(FileResult {
+                    accepted: true,
+                    records: file
+                        .records
+                        .iter()
+                        .map(|message| {
+                            let (id, version) = message.record();
+                            FileRecordResult {
+                                id: id.to_owned(),
+                                version,
+                                result: RecordResult::Ignored,
+                            }
+                        })
+                        .collect(),
+                });
+            }
             let mut receiver = load_receiver(store)?;
             receiver.receive_chain(&file.chain);
             let key = file.sender;
@@ -2361,6 +2385,33 @@ pub(crate) mod tests {
         assert!(preview.sender_removed);
         let result = read_preview(&mut reader, &preview, true, &Held::default()).unwrap();
         assert_eq!(results(&result), ["SENDER_REMOVED"]);
+    }
+
+    #[test]
+    fn a_file_of_the_own_key_is_not_kept_as_records_of_a_sender() {
+        let memo = memo();
+        let mut node = open("node a", manifest("Sender", &["org.example.Memo"]), vec![]);
+        let file = node
+            .write_file(
+                &[OutgoingRecord::new(
+                    new_record_id().unwrap(),
+                    &memo,
+                    memo_value("x", ""),
+                )],
+                None,
+                false,
+            )
+            .unwrap();
+        let preview = node.inspect(&file).unwrap();
+        let result = read_preview(&mut node, &preview, true, &Held::default()).unwrap();
+        assert!(result.accepted);
+        assert_eq!(results(&result), ["IGNORED"]);
+        let own = hex(&node.public_key());
+        assert!(
+            read_json(node.store(), &format!("sender/{own}"))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
