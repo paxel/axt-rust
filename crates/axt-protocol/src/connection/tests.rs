@@ -842,5 +842,30 @@ fn a_removed_device_signs_nothing_and_opens_no_connection() {
         )
     };
     assert!(reopen("node b").is_removed().unwrap());
-    assert!(!reopen("node b2").is_removed().unwrap());
+    let new_key = reopen("node b2");
+    assert!(!new_key.is_removed().unwrap());
+    new_key.may_join(&TestKey::named("node a").public).unwrap();
+}
+
+#[test]
+fn a_removal_that_arrives_elsewhere_ends_the_live_connections() {
+    use crate::device_sets::fixtures::device_remove;
+    let (a, b) = set_of_two();
+    let (a_got, b_got) = (Got::default(), Got::default());
+    let (to_a, from_b) = connect_set(&a, &b, &a_got, &b_got);
+
+    // The removal reaches B outside this connection, as in another one.
+    let removal = device_remove(&TestKey::named("node a"), &TestKey::named("node b"));
+    b.lock().unwrap().live_chain(&removal).unwrap();
+    assert!(b.lock().unwrap().is_removed().unwrap());
+    // This connection, which carried no removal, ends on it without another message.
+    wait_for(&to_a, |e| {
+        matches!(e, ConnectionEvent::Removed).then_some(())
+    });
+    closed(&to_a);
+    closed(&from_b);
+    assert_eq!(
+        to_a.offer(&[(&memo(), 0)]).unwrap_err().code(),
+        Some(crate::ErrorCode::NotAccepted)
+    );
 }

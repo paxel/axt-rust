@@ -601,9 +601,12 @@ impl<S: Store> Connection<S> {
     ///
     /// # Errors
     ///
-    /// `NOT_ACCEPTED` before the connection is open; otherwise only when the answer
-    /// cannot be written.
+    /// `NOT_ACCEPTED` before the connection is open and once the app's key is removed
+    /// from its set; otherwise only when the answer cannot be written.
     pub fn answer_offer(&self, offer_id: &str, accepted: &[&str]) -> Result<(), Error> {
+        // Held while it signs: a removal is applied under this lock.
+        let node = lock(&self.node);
+        node.not_removed()?;
         let mut inner = lock(&self.inner);
         let live = inner
             .live
@@ -620,10 +623,13 @@ impl<S: Store> Connection<S> {
     ///
     /// # Errors
     ///
-    /// `NOT_ACCEPTED` before [`ConnectionEvent::Ready`] or after the connection has
-    /// ended; `DESCRIPTION_INVALID` for a type
+    /// `NOT_ACCEPTED` before [`ConnectionEvent::Ready`], after the connection has ended,
+    /// or once the app's key is removed from its set; `DESCRIPTION_INVALID` for a type
     /// that is no object type; [`Error::Store`] when the system gives no random bytes.
     pub fn offer(&self, types: &[(&TypeDescription, i64)]) -> Result<String, Error> {
+        // Held while it signs: a removal is applied under this lock.
+        let node = lock(&self.node);
+        node.not_removed()?;
         let mut inner = lock(&self.inner);
         if inner.ended || inner.close {
             return Err(not_now("the connection has ended"));
@@ -1037,6 +1043,9 @@ impl<S: Store> Runner<S> {
             // What the other end sent.
             let mut ending = None;
             while let Some(event) = pending.pop_front() {
+                if self.removed() {
+                    break;
+                }
                 last_received = Instant::now();
                 ending = self.on_frame(event);
                 if ending.is_some() || self.removed() {
