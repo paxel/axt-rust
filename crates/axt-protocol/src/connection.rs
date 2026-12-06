@@ -18,8 +18,8 @@
 //!
 //! A new device joins the set of a device of its owner in a connection that a join code
 //! opened (`spec/transports.md`, section 4.7): the member listens with
-//! [`AxtNode::listen_join`] and shows [`Listener::join_code`], the new device connects
-//! with [`AxtNode::connect_join`] and the scanned code. The member's user answers
+//! [`AxtNode::listen`] with `join` on and shows [`Listener::join_code`], the new device
+//! connects with [`AxtNode::connect`] and the scanned code. The member's user answers
 //! [`ConnectionEvent::JoinRequest`] with [`Connection::accept_join`] or
 //! [`Connection::reject_join`]; the new device reports [`ConnectionEvent::Joined`] or
 //! [`ConnectionEvent::Rejected`]. After the join the connection goes on as one between
@@ -236,8 +236,8 @@ impl<S: Store + Send + 'static> Listener<S> {
         self.tcp.local_addr()
     }
 
-    /// The text of the join code of [`AxtNode::listen_join`], for the app to show while
-    /// its user adds a device; `None` for a listener of [`AxtNode::listen`].
+    /// The text of the join code of [`AxtNode::listen`] with `join` on, for the app to
+    /// show while its user adds a device; `None` without `join`.
     pub fn join_code(&self) -> Option<&str> {
         self.join.as_ref().map(|(text, _)| text.as_str())
     }
@@ -269,58 +269,48 @@ impl<S: Store + Send + 'static> AxtNode<S> {
     /// Listens on `address` for live connections on the local network, with the TLS
     /// certificate of a new P-256 key (`spec/transports.md`, sections 4.1 and 4.3).
     ///
+    /// With `join`, it shows a join code: [`Listener::join_code`] gives its text, with the
+    /// app's key and the address and port it listens on (`spec/transports.md`, sections
+    /// 3.1 and 4.7). A client of it is a new device that asks to join the app's set:
+    /// [`ConnectionEvent::JoinRequest`] asks the app's user, and nothing else of the
+    /// client is processed before the answer. The code adds one device, and is shown
+    /// until the listener is dropped.
+    ///
     /// # Errors
     ///
-    /// When the address cannot be bound or the certificate cannot be made; an error of
-    /// the kind `Other` holding `NOT_ACCEPTED` while a `DEVICE_JOIN` of the app's key is
-    /// not completed (see [`AxtNode::connect_join`]).
-    pub fn listen(node: &Arc<Mutex<Self>>, address: impl ToSocketAddrs) -> io::Result<Listener<S>> {
-        Self::listen_with(node, address, Timing::SPEC)
+    /// When the address cannot be bound or the certificate cannot be made; with `join`,
+    /// `InvalidInput` for an address that is no single address of the device, such as
+    /// `0.0.0.0`, which the code cannot show; an error of the kind `Other` holding
+    /// `NOT_ACCEPTED` while a `DEVICE_JOIN` of the app's key is not completed (see
+    /// [`AxtNode::connect`]).
+    pub fn listen(
+        node: &Arc<Mutex<Self>>,
+        address: impl ToSocketAddrs,
+        join: bool,
+    ) -> io::Result<Listener<S>> {
+        Self::listen_with(node, address, join, Timing::SPEC)
     }
 
     /// [`AxtNode::listen`] with the times `timing`.
     pub(crate) fn listen_with(
         node: &Arc<Mutex<Self>>,
         address: impl ToSocketAddrs,
+        join: bool,
         timing: Timing,
     ) -> io::Result<Listener<S>> {
         lock(node).unfinished_join(None).map_err(io::Error::other)?;
         let (tls, certificate) = tls::server_config()?;
-        Ok(Listener {
+        let mut listener = Listener {
             node: Arc::clone(node),
             tcp: TcpListener::bind(address)?,
             tls,
             certificate,
             timing,
             join: None,
-        })
-    }
-
-    /// Listens on `address` as [`AxtNode::listen`] does, and shows a join code for it:
-    /// [`Listener::join_code`] gives its text, with the app's key and the address and port
-    /// it listens on (`spec/transports.md`, sections 3.1 and 4.7). A client of it is a
-    /// new device that asks to join the app's set: [`ConnectionEvent::JoinRequest`] asks
-    /// the app's user, and nothing else of the client is processed before the answer. The
-    /// code adds one device, and is shown until the listener is dropped.
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`AxtNode::listen`]; `InvalidInput` for an address that is no single
-    /// address of the device, such as `0.0.0.0`, which the code cannot show.
-    pub fn listen_join(
-        node: &Arc<Mutex<Self>>,
-        address: impl ToSocketAddrs,
-    ) -> io::Result<Listener<S>> {
-        Self::listen_join_with(node, address, Timing::SPEC)
-    }
-
-    /// [`AxtNode::listen_join`] with the times `timing`.
-    pub(crate) fn listen_join_with(
-        node: &Arc<Mutex<Self>>,
-        address: impl ToSocketAddrs,
-        timing: Timing,
-    ) -> io::Result<Listener<S>> {
-        let mut listener = Self::listen_with(node, address, timing)?;
+        };
+        if !join {
+            return Ok(listener);
+        }
         let at = listener.local_addr()?;
         if at.ip().is_unspecified() {
             return Err(io::Error::new(
@@ -347,96 +337,64 @@ impl<S: Store + Send + 'static> AxtNode<S> {
         Ok(listener)
     }
 
-    /// Connects to another app on the local network: it tries `addresses` in their
-    /// order and keeps the first connection that opens (`spec/transports.md`, section
-    /// 4.1). `expected_key` is the `signing_key` of a scanned code: the other app's
-    /// `HELLO` must carry it, and its key is then accepted without asking the user. The
-    /// connection's records go to `callbacks`.
+    /// Connects to the app that shows `code` on the local network: it tries the code's
+    /// addresses in their order and keeps the first connection that opens, and closes
+    /// unless the other app's `HELLO` carries the code's `signing_key`
+    /// (`spec/transports.md`, sections 3.3 and 4.1). The scan of the code confirms that
+    /// key: it is accepted without asking the user. The connection's records go to
+    /// `callbacks`.
     ///
-    /// The connection runs on its own thread; [`ConnectionEvent::Opened`] or
-    /// [`ConnectionEvent::Closed`] tells how it went.
-    ///
-    /// # Errors
-    ///
-    /// When the TLS configuration cannot be made; an error of the kind `Other` holding
-    /// `NOT_ACCEPTED` while a `DEVICE_JOIN` of the app's key is not completed (see
-    /// [`AxtNode::connect_join`]).
-    pub fn connect(
-        node: &Arc<Mutex<Self>>,
-        addresses: &[SocketAddr],
-        expected_key: Option<[u8; 32]>,
-        callbacks: Callbacks<S>,
-    ) -> io::Result<Connection<S>> {
-        Self::connect_with(node, addresses, expected_key, callbacks, Timing::SPEC)
-    }
-
-    /// [`AxtNode::connect`] with the times `timing`.
-    pub(crate) fn connect_with(
-        node: &Arc<Mutex<Self>>,
-        addresses: &[SocketAddr],
-        expected_key: Option<[u8; 32]>,
-        callbacks: Callbacks<S>,
-        timing: Timing,
-    ) -> io::Result<Connection<S>> {
-        lock(node).unfinished_join(None).map_err(io::Error::other)?;
-        let start = Start::Client {
-            addresses: addresses.to_vec(),
-            config: tls::client_config()?,
-            expected: expected_key,
-            join: false,
-        };
-        Ok(Connection::start(
-            Arc::clone(node),
-            start,
-            callbacks,
-            timing,
-        ))
-    }
-}
-
-impl<S: Store + Send + 'static> AxtNode<S> {
-    /// Joins the set of the device that shows the join code `code`, which the app's user
-    /// scanned after asking the app to join (`spec/transports.md`, section 4.7): it
-    /// connects to the code's addresses, closes unless the other end's `HELLO` carries
-    /// the code's key, and sends its `DEVICE_JOIN`. [`ConnectionEvent::Joined`] or
-    /// [`ConnectionEvent::Rejected`] tells the answer; after the first the connection
-    /// goes on as one between two devices of the set.
+    /// A join code makes the app join the set of the device that shows it
+    /// (`spec/transports.md`, section 4.7): it sends its `DEVICE_JOIN`, and
+    /// [`ConnectionEvent::Joined`] or [`ConnectionEvent::Rejected`] tells the answer;
+    /// after the first the connection goes on as one between two devices of the set. An
+    /// app whose set has, or has had, another device is not joining: a join code leads it
+    /// to no connection, and its key is not taken as another app's (section 3.3).
     ///
     /// A sent `DEVICE_JOIN` binds the app's key: that member may add it at any time. An
     /// app whose user no longer wants a join that was not completed opens its node with
     /// a new signing key; until then the library refuses to send anything else with
     /// this key (`spec/keys.md`, section 5.2).
     ///
-    /// An app connects only to a join code its user scanned to join; a join code
-    /// scanned otherwise leads to no connection, and its key is not another app's
-    /// (`spec/transports.md`, section 3.3).
+    /// The connection runs on its own thread; [`ConnectionEvent::Opened`] or
+    /// [`ConnectionEvent::Closed`] tells how it went.
     ///
     /// # Errors
     ///
-    /// `InvalidInput` for a code that is no join code; an error of the kind `Other`
-    /// holding `NOT_ACCEPTED` when the app's set has or had another device, or its key
-    /// sent a `DEVICE_JOIN` to another member; the errors of [`AxtNode::connect`].
-    pub fn connect_join(
+    /// `InvalidInput` for a code without `local`; an error of the kind `Other` holding
+    /// `NOT_ACCEPTED` for a join code while the app is not joining, and while a
+    /// `DEVICE_JOIN` of the app's key to another member than the code's is not completed;
+    /// when the TLS configuration cannot be made.
+    pub fn connect(
         node: &Arc<Mutex<Self>>,
         code: &QrPayload,
         callbacks: Callbacks<S>,
     ) -> io::Result<Connection<S>> {
-        Self::connect_join_with(node, code, callbacks, Timing::SPEC)
+        Self::connect_with(node, code, callbacks, Timing::SPEC)
     }
 
-    /// [`AxtNode::connect_join`] with the times `timing`.
-    pub(crate) fn connect_join_with(
+    /// [`AxtNode::connect`] with the times `timing`.
+    pub(crate) fn connect_with(
         node: &Arc<Mutex<Self>>,
         code: &QrPayload,
         callbacks: Callbacks<S>,
         timing: Timing,
     ) -> io::Result<Connection<S>> {
-        let local = code.local.as_ref().filter(|_| code.join).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "the code is no join code")
+        let local = code.local.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the code shows no address on the local network",
+            )
         })?;
-        lock(node)
-            .may_join(&code.signing_key)
+        {
+            let node = lock(node);
+            if code.join {
+                node.may_join(&code.signing_key)
+            } else {
+                node.unfinished_join(None)
+            }
             .map_err(io::Error::other)?;
+        }
         let start = Start::Client {
             addresses: local
                 .addresses
@@ -445,7 +403,7 @@ impl<S: Store + Send + 'static> AxtNode<S> {
                 .collect(),
             config: tls::client_config()?,
             expected: Some(code.signing_key),
-            join: true,
+            join: code.join,
         };
         Ok(Connection::start(
             Arc::clone(node),

@@ -587,7 +587,7 @@ impl<S: Store> AxtNode<S> {
     /// kind or value than its state holds, `MANIFEST_INVALID` for a manifest content that
     /// is no `axt.Manifest`, `VERSION_INVALID` when no state stamp is left,
     /// `NOT_ACCEPTED` while a `DEVICE_JOIN` of the app's key is not completed (see
-    /// [`AxtNode::connect_join`]), and [`Error::Store`] when the store fails, holds no
+    /// [`AxtNode::connect`]), and [`Error::Store`] when the store fails, holds no
     /// AXT state the library can read, or the system gives no random bytes; the
     /// transaction is then rolled back.
     pub fn write_file(

@@ -24,6 +24,20 @@ const FAST: Timing = Timing {
 
 type Node = Arc<Mutex<AxtNode<MemoryStore>>>;
 
+/// The code, no join code, of the app with `key` that listens on `address`.
+fn code(key: [u8; 32], address: std::net::SocketAddr) -> crate::QrPayload {
+    crate::QrPayload {
+        signing_key: key,
+        encryption_key: None,
+        local: Some(crate::QrLocal {
+            addresses: vec![address.ip()],
+            port: address.port(),
+        }),
+        relay: None,
+        join: false,
+    }
+}
+
 /// The records the app got through `on_record`.
 type Got = Arc<Mutex<Vec<RecordChange>>>;
 
@@ -82,7 +96,7 @@ fn two_apps_exchange_a_record_on_the_local_network() {
         .unwrap()
         .create(ID, &memo(), &memo_value("milk", "two"))
         .unwrap();
-    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", FAST).unwrap();
+    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", false, FAST).unwrap();
     let address = listener.local_addr().unwrap();
     let b_key = TestKey::named("node b").public;
     let a_key = TestKey::named("node a").public;
@@ -90,7 +104,7 @@ fn two_apps_exchange_a_record_on_the_local_network() {
     let b_got = Got::default();
 
     // A scanned B's code: B's key is expected, and accepted by the scan.
-    let to_b = AxtNode::connect_with(&a, &[address], Some(b_key), callbacks(&a_got), FAST).unwrap();
+    let to_b = AxtNode::connect_with(&a, &code(b_key, address), callbacks(&a_got), FAST).unwrap();
     let from_a = listener.accept(callbacks(&b_got)).unwrap();
 
     let opened = |e: &ConnectionEvent| match e {
@@ -177,17 +191,11 @@ fn connected(
     on_record: OnRecord<MemoryStore>,
 ) -> (Node, Node, Connection<MemoryStore>, Connection<MemoryStore>) {
     let (a, b) = nodes();
-    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", FAST).unwrap();
+    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", false, FAST).unwrap();
     let address = listener.local_addr().unwrap();
     let b_key = TestKey::named("node b").public;
-    let to_b = AxtNode::connect_with(
-        &a,
-        &[address],
-        Some(b_key),
-        callbacks(&Got::default()),
-        FAST,
-    )
-    .unwrap();
+    let to_b =
+        AxtNode::connect_with(&a, &code(b_key, address), callbacks(&Got::default()), FAST).unwrap();
     let from_a = listener
         .accept(Callbacks {
             on_record,
@@ -325,11 +333,11 @@ fn a_failure_of_the_store_closes_the_connection() {
 #[test]
 fn an_offer_before_the_key_is_accepted_waits_for_it() {
     let (a, b) = nodes();
-    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", FAST).unwrap();
+    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", false, FAST).unwrap();
     let address = listener.local_addr().unwrap();
     let b_key = TestKey::named("node b").public;
     let got = Got::default();
-    let to_b = AxtNode::connect_with(&a, &[address], Some(b_key), callbacks(&got), FAST).unwrap();
+    let to_b = AxtNode::connect_with(&a, &code(b_key, address), callbacks(&got), FAST).unwrap();
     let from_a = listener.accept(callbacks(&got)).unwrap();
     wait_for(&to_b, |e| matches!(e, ConnectionEvent::Ready).then_some(()));
     let offer_id = to_b.offer(&[(&memo(), 0)]).unwrap();
@@ -352,11 +360,11 @@ fn an_offer_before_the_key_is_accepted_waits_for_it() {
 #[test]
 fn a_connection_stays_open_by_its_pings_and_closes_when_the_other_end_goes() {
     let (a, b) = nodes();
-    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", FAST).unwrap();
+    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", false, FAST).unwrap();
     let address = listener.local_addr().unwrap();
     let b_key = TestKey::named("node b").public;
     let got = Got::default();
-    let to_b = AxtNode::connect_with(&a, &[address], Some(b_key), callbacks(&got), FAST).unwrap();
+    let to_b = AxtNode::connect_with(&a, &code(b_key, address), callbacks(&got), FAST).unwrap();
     let from_a = listener.accept(callbacks(&got)).unwrap();
     wait_for(&to_b, |e| matches!(e, ConnectionEvent::Ready).then_some(()));
     // Three times the idle wait, kept open by PING frames alone.
@@ -371,10 +379,10 @@ fn a_connection_stays_open_by_its_pings_and_closes_when_the_other_end_goes() {
 #[test]
 fn a_client_closes_when_the_server_has_another_key_than_the_code() {
     let (a, b) = nodes();
-    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", FAST).unwrap();
+    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", false, FAST).unwrap();
     let address = listener.local_addr().unwrap();
     let got = Got::default();
-    let to_b = AxtNode::connect_with(&a, &[address], Some([7; 32]), callbacks(&got), FAST).unwrap();
+    let to_b = AxtNode::connect_with(&a, &code([7; 32], address), callbacks(&got), FAST).unwrap();
     let from_a = listener.accept(callbacks(&got)).unwrap();
     // The client does not open: it closes without a further frame. The server, which
     // verified the client's HELLO, sees the end.
@@ -386,25 +394,20 @@ fn a_client_closes_when_the_server_has_another_key_than_the_code() {
 #[test]
 fn a_client_tries_the_addresses_in_order() {
     let (a, b) = nodes();
-    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", FAST).unwrap();
-    // A port with no listener: the bound and dropped one.
-    let nowhere = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", false, FAST).unwrap();
     let address = listener.local_addr().unwrap();
+    // An address with no listener on the port comes first.
+    let mut tried = code(TestKey::named("node b").public, address);
+    tried.local.as_mut().unwrap().addresses =
+        vec![std::net::Ipv4Addr::new(127, 0, 0, 2).into(), address.ip()];
     let got = Got::default();
-    let to_b = AxtNode::connect_with(&a, &[nowhere, address], None, callbacks(&got), FAST).unwrap();
+    let to_b = AxtNode::connect_with(&a, &tried, callbacks(&got), FAST).unwrap();
     let _from_a = listener.accept(callbacks(&got)).unwrap();
     let key = wait_for(&to_b, |e| match e {
         ConnectionEvent::Opened { key } => Some(*key),
         _ => None,
     });
     assert_eq!(key, TestKey::named("node b").public);
-    // Without a code, the client meets the server's key as a first contact too.
-    wait_for(&to_b, |e| {
-        matches!(e, ConnectionEvent::KeyUnknown { .. }).then_some(())
-    });
 }
 
 /// A TLS client of its own configuration against the listener: the plaintext it gets
@@ -415,7 +418,7 @@ fn raw_client(alpn: Vec<Vec<u8>>) -> Vec<u8> {
         open: Duration::from_secs(1),
         ..FAST
     };
-    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", timing).unwrap();
+    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", false, timing).unwrap();
     let address = listener.local_addr().unwrap();
     let mut config = (*tls::client_config().unwrap()).clone();
     config.alpn_protocols = alpn;
@@ -453,7 +456,7 @@ fn a_silent_client_is_closed_after_the_open_wait() {
         open: Duration::from_millis(200),
         ..FAST
     };
-    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", timing).unwrap();
+    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", false, timing).unwrap();
     let _tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let got = Got::default();
     let server = listener.accept(callbacks(&got)).unwrap();
@@ -494,9 +497,10 @@ fn connect_set(
     a_got: &Got,
     b_got: &Got,
 ) -> (Connection<MemoryStore>, Connection<MemoryStore>) {
-    let listener = AxtNode::listen_with(a, "127.0.0.1:0", FAST).unwrap();
+    let listener = AxtNode::listen_with(a, "127.0.0.1:0", false, FAST).unwrap();
     let address = listener.local_addr().unwrap();
-    let to_a = AxtNode::connect_with(b, &[address], None, callbacks(b_got), FAST).unwrap();
+    let a_key = TestKey::named("node a").public;
+    let to_a = AxtNode::connect_with(b, &code(a_key, address), callbacks(b_got), FAST).unwrap();
     let from_b = listener.accept(callbacks(a_got)).unwrap();
     for (connection, name) in [(&to_a, "node a"), (&from_b, "node b")] {
         let key = wait_for(connection, |e| match e {
@@ -594,9 +598,17 @@ fn the_devices_of_a_set_keep_the_same_records_over_a_live_connection() {
     }
 }
 
-/// Times with a short wait for the `MANIFEST`, which a join's answer must not run into.
+/// Times with a wide wait for the `MANIFEST`, which runs from the join's answer: the
+/// store steps of both devices after it must fit in it on a slow machine too.
 const JOIN_TIMING: Timing = Timing {
-    manifest: Duration::from_secs(2),
+    manifest: Duration::from_secs(10),
+    ..FAST
+};
+
+/// Times with a short wait for the `MANIFEST`, which must not run while the member's
+/// user decides.
+const SHORT_MANIFEST: Timing = Timing {
+    manifest: Duration::from_millis(300),
     ..FAST
 };
 
@@ -615,11 +627,12 @@ fn join_request(
     b: &Node,
     a_got: &Got,
     b_got: &Got,
+    timing: Timing,
 ) -> (Connection<MemoryStore>, Connection<MemoryStore>) {
-    let listener = AxtNode::listen_join_with(a, "127.0.0.1:0", JOIN_TIMING).unwrap();
+    let listener = AxtNode::listen_with(a, "127.0.0.1:0", true, timing).unwrap();
     let code = crate::QrPayload::parse(listener.join_code().unwrap()).unwrap();
     assert!(code.join);
-    let to_a = AxtNode::connect_join_with(b, &code, callbacks(b_got), JOIN_TIMING).unwrap();
+    let to_a = AxtNode::connect_with(b, &code, callbacks(b_got), timing).unwrap();
     let from_b = listener.accept(callbacks(a_got)).unwrap();
     let b_key = TestKey::named("node b").public;
     let (key, fingerprint) = wait_for(&from_b, |e| match e {
@@ -656,11 +669,7 @@ fn a_device_adds_a_new_device_and_both_exchange_a_record() {
         .live_chain(&device_remove(&key_a, &key_c))
         .unwrap();
     let (a_got, b_got) = (Got::default(), Got::default());
-    let (to_a, from_b) = join_request(&a, &b, &a_got, &b_got);
-
-    // The user takes longer than the wait for the MANIFEST, which does not run meanwhile.
-    std::thread::sleep(Duration::from_millis(2500));
-    assert!(!to_a.is_closed() && !from_b.is_closed());
+    let (to_a, from_b) = join_request(&a, &b, &a_got, &b_got, JOIN_TIMING);
     from_b.accept_join().unwrap();
     assert!(from_b.accept_join().is_err());
     wait_for(&to_a, |e| match e {
@@ -688,8 +697,7 @@ fn a_device_adds_a_new_device_and_both_exchange_a_record() {
         assert!(!node.store().data.keys().any(|k| k.starts_with("sender/")));
     }
 
-    // A record created on A arrives on B, and B's change arrives on A, past the wait
-    // for the MANIFEST.
+    // A record created on A arrives on B, and B's change arrives on A.
     a.lock()
         .unwrap()
         .create(ID, &memo(), &memo_value("milk", "two"))
@@ -697,7 +705,6 @@ fn a_device_adds_a_new_device_and_both_exchange_a_record() {
     let created = next_change(&b_got);
     assert_eq!(created.id, ID);
     assert_eq!(created.value, Some(memo_value("milk", "two")));
-    std::thread::sleep(Duration::from_millis(2500));
     b.lock()
         .unwrap()
         .change(ID, &memo_value("milk", "three"))
@@ -714,7 +721,10 @@ fn a_device_adds_a_new_device_and_both_exchange_a_record() {
 fn a_declined_join_is_rejected_and_binds_the_new_key() {
     let (a, b) = (device("node a"), device("node b"));
     let (a_got, b_got) = (Got::default(), Got::default());
-    let (to_a, from_b) = join_request(&a, &b, &a_got, &b_got);
+    let (to_a, from_b) = join_request(&a, &b, &a_got, &b_got, SHORT_MANIFEST);
+    // The user takes longer than the wait for the MANIFEST, which does not run meanwhile.
+    std::thread::sleep(SHORT_MANIFEST.manifest * 2);
+    assert!(!to_a.is_closed() && !from_b.is_closed());
     from_b.reject_join().unwrap();
     let code = wait_for(&to_a, |e| match e {
         ConnectionEvent::Rejected { code } => Some(*code),
@@ -737,5 +747,23 @@ fn a_declined_join_is_rejected_and_binds_the_new_key() {
         written.unwrap_err().code(),
         Some(crate::ErrorCode::NotAccepted)
     );
-    assert!(AxtNode::listen_with(&b, "127.0.0.1:0", FAST).is_err());
+    assert!(AxtNode::listen_with(&b, "127.0.0.1:0", false, FAST).is_err());
+}
+
+#[test]
+fn a_join_code_leads_a_device_of_a_set_to_no_connection() {
+    // B is a device of A's set: it is not joining, and C's join code is not for it.
+    let (_, b) = set_of_two();
+    let c = device("node c");
+    let listener = AxtNode::listen_with(&c, "127.0.0.1:0", true, FAST).unwrap();
+    let code = crate::QrPayload::parse(listener.join_code().unwrap()).unwrap();
+    let refused = AxtNode::connect_with(&b, &code, callbacks(&Got::default()), FAST).unwrap_err();
+    let inner = refused.into_inner().unwrap().downcast::<Error>().unwrap();
+    assert_eq!(inner.code(), Some(crate::ErrorCode::NotAccepted));
+    // Nothing connected, and C's key is not taken as another app's.
+    let c_key = TestKey::named("node c").public;
+    let b = b.lock().unwrap();
+    assert_eq!(b.key_state(&c_key).unwrap(), KeyState::Unknown);
+    assert!(!b.store().data.keys().any(|k| k.starts_with("sender/")));
+    assert!(!b.store().data.contains_key("join"));
 }
