@@ -346,6 +346,10 @@ impl<S: Store> AxtNode<S> {
     pub fn inspect(&self, file: &[u8]) -> Result<FilePreview, Error> {
         let checked = check_file(file)?;
         let mut receiver = load_receiver(&self.store)?;
+        // The own set takes part as a sender, so that its devices are no first contact.
+        receiver
+            .senders
+            .push(load_own_set(&self.store, &self.public_key)?);
         receiver.receive_chain(&checked.chain);
         let app_name = checked
             .manifest
@@ -374,7 +378,7 @@ impl<S: Store> AxtNode<S> {
             sender: hex(&checked.sender),
             short_fingerprint: short_fingerprint(&checked.sender),
             app_name,
-            first_contact: state == KeyState::Unknown && checked.sender != self.public_key,
+            first_contact: state == KeyState::Unknown,
             sender_removed: state == KeyState::Removed,
             fitting,
             file: checked,
@@ -416,10 +420,21 @@ impl<S: Store> AxtNode<S> {
         } = self;
         store.transaction(|store| {
             let file = &preview.file;
-            if file.sender == *public_key {
+            let mut receiver = load_receiver(store)?;
+            let own = receive_chain_with_own_set(store, &mut receiver, public_key, &file.chain)?;
+            let key = file.sender;
+            let of_own_set = own.current.contains(&key);
+            if of_own_set || own.removed.contains(&key) {
                 // A file of the app's own set: its records are records of the set, never
                 // records received from a sender, and the library does not take them
-                // (`spec/sync.md`, section 13.4).
+                // (`spec/sync.md`, section 13.4). A removed device of the set signs
+                // nothing the app takes.
+                save_senders(store, &receiver)?;
+                let result = if of_own_set {
+                    RecordResult::Ignored
+                } else {
+                    RecordResult::SenderRemoved
+                };
                 return Ok(FileResult {
                     accepted: true,
                     records: file
@@ -430,15 +445,12 @@ impl<S: Store> AxtNode<S> {
                             FileRecordResult {
                                 id: id.to_owned(),
                                 version,
-                                result: RecordResult::Ignored,
+                                result,
                             }
                         })
                         .collect(),
                 });
             }
-            let mut receiver = load_receiver(store)?;
-            receiver.receive_chain(&file.chain);
-            let key = file.sender;
             if receiver.state_of(&key) == KeyState::Unknown {
                 if !accept_sender {
                     return Ok(FileResult {
@@ -906,6 +918,53 @@ fn load_receiver<S: Store>(store: &S) -> Result<DeviceSetReceiver, Error> {
         }
     }
     Ok(receiver)
+}
+
+/// The app's own set (`spec/sync.md`, section 7.1): its current and its removed keys,
+/// kept at `own_set`, named by the app's own key as hexadecimal text; the app's own key
+/// alone until a chain adds a device.
+fn load_own_set<S: Store>(store: &S, public_key: &Key) -> Result<KnownSender, Error> {
+    let mut own = KnownSender {
+        name: hex(public_key),
+        current: BTreeSet::from([*public_key]),
+        ..KnownSender::default()
+    };
+    if let Some(json) = read_json(store, "own_set")? {
+        own.current = keys_of(&json, "current", "own_set")?;
+        own.removed = keys_of(&json, "removed", "own_set")?;
+    }
+    Ok(own)
+}
+
+/// Takes `chain` into `receiver` and the app's own set, which takes part as a sender
+/// (`spec/keys.md`, section 5.5), and saves the own set when the chain changed it; gives
+/// the own set. The receiver's senders are the caller's to save.
+fn receive_chain_with_own_set<S: Store>(
+    store: &mut S,
+    receiver: &mut DeviceSetReceiver,
+    public_key: &Key,
+    chain: &[Vec<u8>],
+) -> Result<KnownSender, Error> {
+    let before = load_own_set(store, public_key)?;
+    receiver.senders.push(before.clone());
+    receiver.receive_chain(chain);
+    let at = receiver
+        .senders
+        .iter()
+        .position(|s| s.current.contains(public_key) || s.removed.contains(public_key));
+    let own = match at {
+        Some(at) => receiver.senders.remove(at),
+        None => before.clone(),
+    };
+    if own.current != before.current || own.removed != before.removed {
+        let hexes = |keys: &BTreeSet<Key>| keys.iter().map(|k| hex(k)).collect::<Vec<_>>();
+        write_json(
+            store,
+            "own_set",
+            &json!({"current": hexes(&own.current), "removed": hexes(&own.removed)}),
+        )?;
+    }
+    Ok(own)
 }
 
 /// Saves the receiver's known senders and their joins.
@@ -2472,6 +2531,73 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// A file of `signer` with `chain` before the record `memo_value(text, "")`.
+    fn file_with_chain(signer: &TestKey, chain: &[Vec<u8>], text: &str) -> Vec<u8> {
+        let memo = memo();
+        let signer = Signer {
+            seed: &signer.seed,
+            public_key: signer.public,
+        };
+        let mut types = Vec::new();
+        let records = record_messages(
+            &mut MemoryStore::default(),
+            &signer,
+            &|| 1_700_000_000_000,
+            &[OutgoingRecord::new(
+                new_record_id().unwrap(),
+                &memo,
+                memo_value(text, ""),
+            )],
+            None,
+            false,
+            false,
+            &mut types,
+        )
+        .unwrap();
+        let mut datums: Vec<Vec<u8>> = chain.iter().map(|m| m[10..].to_vec()).collect();
+        datums.extend(records);
+        signed_file(&signer, &types, &datums).unwrap()
+    }
+
+    #[test]
+    fn a_file_of_a_device_of_the_own_set_is_no_first_contact_and_not_kept() {
+        use crate::device_sets::fixtures::{device_add, device_remove};
+        let (a, b, c) = (
+            TestKey::named("node a"),
+            TestKey::named("node b"),
+            TestKey::named("node c"),
+        );
+        let mut node = open("node a", manifest("A", &["org.example.Memo"]), vec![memo()]);
+        // Without the chain, b is a first contact.
+        let plain = file_with_chain(&b, &[], "x");
+        assert!(node.inspect(&plain).unwrap().first_contact);
+        // The chain in which a adds b makes b a device of a's own set.
+        let joined = file_with_chain(&b, &[device_add(&a, &b)], "y");
+        let preview = node.inspect(&joined).unwrap();
+        assert!(!preview.first_contact);
+        let result = read_preview(&mut node, &preview, false, &Held::default()).unwrap();
+        assert!(result.accepted);
+        assert_eq!(results(&result), ["IGNORED"]);
+        let own_set = read_json(node.store(), "own_set").unwrap().unwrap();
+        assert_eq!(own_set["current"].as_array().unwrap().len(), 2);
+        assert!(
+            read_json(node.store(), &format!("sender/{}", hex(&b.public)))
+                .unwrap()
+                .is_none()
+        );
+        // The set is kept: a later file of b without a chain is of the set as well.
+        let preview = node.inspect(&plain).unwrap();
+        assert!(!preview.first_contact);
+        let result = read_preview(&mut node, &preview, false, &Held::default()).unwrap();
+        assert_eq!(results(&result), ["IGNORED"]);
+        // A device that b adds is of the set too; once removed, it signs nothing taken.
+        let file = file_with_chain(&c, &[device_add(&b, &c), device_remove(&a, &c)], "z");
+        let preview = node.inspect(&file).unwrap();
+        assert!(!preview.first_contact);
+        let result = read_preview(&mut node, &preview, false, &Held::default()).unwrap();
+        assert_eq!(results(&result), ["SENDER_REMOVED"]);
     }
 
     #[test]

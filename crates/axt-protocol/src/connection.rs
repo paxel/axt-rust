@@ -815,6 +815,14 @@ impl<S: Store> Runner<S> {
     /// (`spec/keys.md`, sections 3.3 and 3.4): the connection closes.
     fn begin(&mut self, peer: Key) -> Result<bool, Error> {
         let mut node = lock(&self.node);
+        if node.of_own_set(&peer)? {
+            // The exchange between the devices of a set (spec/sync.md, section 13.1) is
+            // not run in a live connection yet; the app protocol is not for them.
+            return Err(Error::axt(
+                crate::error::ErrorCode::NotAccepted,
+                "the other end is a device of the app's own set, whose exchange is not run yet",
+            ));
+        }
         let mut state = node.key_state(&peer)?;
         match state {
             KeyState::Removed | KeyState::Refused => return Ok(false),

@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 
 use super::{
     AxtNode, OutgoingRecord, RecordChange, RecordChangeKind, Signer, Store, axt_body, index,
-    load_held, load_own_state, load_receiver, now_ms, record_messages, revised_manifest, save_held,
-    save_senders,
+    load_held, load_own_set, load_own_state, load_receiver, now_ms, receive_chain_with_own_set,
+    record_messages, revised_manifest, save_held, save_senders,
 };
 use crate::connection::Callbacks;
 use crate::device_sets::{Key, KeyState, KnownSender};
@@ -71,11 +71,19 @@ impl<S: Store> AxtNode<S> {
     /// Takes a `DEVICE_ADD` or a `DEVICE_REMOVE` of a live connection into the known
     /// senders of the store (`spec/keys.md`, section 5.5).
     pub(crate) fn live_chain(&mut self, message: &[u8]) -> Result<(), Error> {
+        let public_key = self.public_key;
         self.store.transaction(|store| {
             let mut receiver = load_receiver(store)?;
-            receiver.receive_chain(&[message.to_vec()]);
+            receive_chain_with_own_set(store, &mut receiver, &public_key, &[message.to_vec()])?;
             save_senders(store, &receiver)
         })
+    }
+
+    /// Whether `key` is a key of the app's own set, current or removed: its own key or
+    /// a device of its set.
+    pub(crate) fn of_own_set(&self, key: &Key) -> Result<bool, Error> {
+        let own = load_own_set(&self.store, &self.public_key)?;
+        Ok(own.current.contains(key) || own.removed.contains(key))
     }
 
     /// Processes one message of the other app of a live connection with `live`. A
