@@ -3132,6 +3132,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_change_writes_with_the_app_s_own_type_of_the_record() {
+        let memo = memo();
+        let mut node = open("node a", manifest("S", &[]), vec![]);
+        let id = new_record_id().unwrap();
+        node.create(&id, &memo, &memo_value("hello", "n")).unwrap();
+        let before = own_state(&node, &id);
+        // The app's next version of the type adds a field.
+        let memo_2 = object_type(
+            "org.example.Memo",
+            vec![text_field("text"), text_field("note"), text_field("tag")],
+        );
+        let mut config = NodeConfig::new(manifest("S", &[]));
+        config.readers = vec![memo_2.clone()];
+        let store = MemoryStore {
+            data: std::mem::take(&mut node.store_mut().data),
+        };
+        let mut node = AxtNode::open(
+            store,
+            TestKey::named("node a").seed,
+            EncryptionSeed::new([3; 32]),
+            config,
+        );
+        let value = record(vec![
+            ("text", s("hello")),
+            ("note", s("m")),
+            ("tag", s("t")),
+        ]);
+        node.change(&id, &value).unwrap();
+        let after = own_state(&node, &id);
+        assert_eq!(after.state.fields["text"], before.state.fields["text"]);
+        for name in ["note", "tag"] {
+            assert_eq!(after.state.fields[name].schema, memo_2.fingerprint().0);
+            assert!(after.state.fields[name].stamp > before.state.state_stamp.unwrap());
+        }
+        assert_eq!(after.description, memo_2.fingerprint().0);
+    }
+
+    #[test]
     fn a_change_is_not_made_without_two_stamps() {
         let memo = memo();
         let mut config = NodeConfig::new(manifest("S", &[]));
