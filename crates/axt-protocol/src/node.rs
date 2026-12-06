@@ -235,7 +235,8 @@ pub struct FilePreview {
     pub short_fingerprint: String,
     /// The app name of a valid `MANIFEST` in the file, or `None`.
     pub app_name: Option<String>,
-    /// Whether the sender is no known sender, even after the file's chain.
+    /// Whether the sender is no known sender, even after the file's chain; never for a
+    /// file of the app's own key, about which the user is not asked.
     pub first_contact: bool,
     /// Whether the sender is a removed key, so that nothing is applied.
     pub sender_removed: bool,
@@ -371,7 +372,7 @@ impl<S: Store> AxtNode<S> {
             sender: hex(&checked.sender),
             short_fingerprint: short_fingerprint(&checked.sender),
             app_name,
-            first_contact: state == KeyState::Unknown,
+            first_contact: state == KeyState::Unknown && checked.sender != self.public_key,
             sender_removed: state == KeyState::Removed,
             fitting,
             file: checked,
@@ -2403,6 +2404,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         let preview = node.inspect(&file).unwrap();
+        assert!(!preview.first_contact);
         let result = read_preview(&mut node, &preview, true, &Held::default()).unwrap();
         assert!(result.accepted);
         assert_eq!(results(&result), ["IGNORED"]);
