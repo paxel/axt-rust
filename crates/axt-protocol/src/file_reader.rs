@@ -84,6 +84,8 @@ pub(crate) struct CheckedFile {
     pub(crate) chain: Vec<Vec<u8>>,
     /// The body of its `MANIFEST`, or `None`.
     pub(crate) manifest: Option<Vec<u8>>,
+    /// Its `MANIFEST` as a live message, or `None`.
+    pub(crate) manifest_message: Option<Vec<u8>>,
     /// Its record messages, `DATA`, `DELETE` and `WITHDRAW`.
     pub(crate) records: Vec<FileMessage>,
 }
@@ -173,6 +175,7 @@ pub(crate) fn check_file(file: &[u8]) -> Result<CheckedFile, Error> {
     let fingerprint = envelope_fingerprint()?.0;
     let mut chain = Vec::new();
     let mut manifest: Option<Vec<u8>> = None;
+    let mut manifest_message: Option<Vec<u8>> = None;
     let mut records = Vec::new();
     for datum in &container.datums {
         let message = [[0xc3, 0x01].as_slice(), &fingerprint, datum].concat();
@@ -227,6 +230,7 @@ pub(crate) fn check_file(file: &[u8]) -> Result<CheckedFile, Error> {
         }
         if kind == Kind::Manifest {
             manifest = Some(envelope.body);
+            manifest_message = Some(message);
         } else {
             records.push(FileMessage { envelope });
         }
@@ -236,6 +240,7 @@ pub(crate) fn check_file(file: &[u8]) -> Result<CheckedFile, Error> {
         schemas,
         chain,
         manifest,
+        manifest_message,
         records,
     })
 }
@@ -261,8 +266,8 @@ pub enum RecordResult {
     /// The message was applied with this outcome.
     Outcome(Outcome),
     /// A `WITHDRAW` to an app that is not this one, which leaves the file standing; or,
-    /// from [`crate::AxtNode::apply`], a record of a file of the app's own key, which is
-    /// not kept as a record of a sender.
+    /// from [`crate::AxtNode::apply`], a record of a file of the app's own set that the
+    /// library does not take, which is never kept as a record of a sender.
     Ignored,
     /// A `DATA` of a type that does not fit the app's manifest.
     DoesNotFit,

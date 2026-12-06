@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::Sender;
 
+use super::others::{change_of_layer, layer_before, layer_changed, take_forwarded};
 use super::{
     AxtNode, RecordChange, RecordChangeKind, Signer, Store, axt_body, load_own_set, now_ms,
     own_chain, revised_manifest, written_with,
@@ -14,21 +15,25 @@ use crate::device_sets::Key;
 use crate::envelope::{self, Kind};
 use crate::error::{Error, ErrorCode};
 use crate::keys::SigningSeed;
-use crate::records::{Outcome, element_lists_of};
+use crate::records::{DeleteWithLocalChanges, Outcome, element_lists_of};
 use crate::schema::Schema;
 use crate::shown::{list_bytes, order_of};
-use crate::siblings::{Channel, Device, Held, Transient, addressee};
+use crate::siblings::{Channel, Device, Held, OnDelete, Transient, addressee, forwarded};
 use crate::sync::SchemaPrint;
 use crate::type_description::TypeDescription;
 use crate::value::{Value, hex};
+
+/// Where the messages of one live connection go, with the number of the connection.
+type Outbox = (u64, Sender<Vec<u8>>);
 
 /// The live connections to devices of the app's own set: the offers of each channel,
 /// and where the messages for each device go.
 #[derive(Default)]
 pub(crate) struct SetLinks {
     channels: BTreeMap<Key, Channel>,
-    /// Where the messages for each device go, with the number of its connection.
-    outboxes: BTreeMap<Key, (u64, Sender<Vec<u8>>)>,
+    /// Where the messages for each device go, with the number of its connection: of the
+    /// open connections to it, the newest one, which is the last.
+    outboxes: BTreeMap<Key, Vec<Outbox>>,
     /// The number of the last connection.
     last: u64,
 }
@@ -41,7 +46,7 @@ impl SetLinks {
             .filter_map(|m| Some((addressee(&m)?, m)))
             .chain(passed);
         for (to, m) in addressed {
-            if let Some((_, outbox)) = self.outboxes.get(&to) {
+            if let Some((_, outbox)) = self.outboxes.get(&to).and_then(|o| o.last()) {
                 // A connection that has just ended takes nothing; what was due stays due.
                 let _ = outbox.send(m);
             }
@@ -175,6 +180,95 @@ fn change_of_record(m: &[u8]) -> Option<String> {
     Some(envelope.record?.id)
 }
 
+/// What a step of the device of the app's own set needs of the node (see
+/// [`AxtNode::device_context`]).
+pub(crate) struct DeviceContext {
+    seed: [u8; 32],
+    public_key: Key,
+    now: i64,
+    channels: BTreeMap<Key, Channel>,
+    readers: BTreeMap<String, TypeDescription>,
+    on_delete: OnDelete,
+    on_withdraw: OnDelete,
+}
+
+impl DeviceContext {
+    /// The app's own key.
+    pub(crate) fn public_key(&self) -> Key {
+        self.public_key
+    }
+}
+
+/// What a step of the device leaves for after the transaction: the messages it sends,
+/// the manifests it passes on, and its channels.
+pub(crate) struct Stepped {
+    sent: Vec<Vec<u8>>,
+    passed: Vec<(Key, Vec<u8>)>,
+    channels: BTreeMap<Key, Channel>,
+}
+
+/// The number of the day of `now_ms`, counted from 1970-01-01.
+fn day_of(now_ms: i64) -> i64 {
+    now_ms.div_euclid(MS_PER_DAY)
+}
+
+/// Milliseconds in a day.
+const MS_PER_DAY: i64 = 86_400_000;
+
+/// Runs `step` on the device of the app's own set inside a transaction of the store
+/// that the caller holds: the device as the store holds it, following the own set, with
+/// the days that passed on the node's clock since its last step; and what the step
+/// changes written back. `DEVICE_REJECTED` once the app's key is removed from its set.
+pub(crate) fn in_device<S: Store, T>(
+    store: &mut S,
+    context: &DeviceContext,
+    step: impl FnOnce(
+        &mut S,
+        &mut Device,
+        &BTreeMap<String, TypeDescription>,
+    ) -> Result<(T, Vec<Vec<u8>>), Error>,
+) -> Result<(T, Stepped), Error> {
+    let own = load_own_set(store, &context.public_key)?;
+    if own.removed.contains(&context.public_key) {
+        return Err(removed());
+    }
+    let open: BTreeSet<Key> = context
+        .channels
+        .iter()
+        .filter(|(_, c)| c.is_open())
+        .map(|(k, _)| *k)
+        .collect();
+    let mut transient = Transient::live(
+        SigningSeed::new(context.seed),
+        context.now,
+        context.channels.clone(),
+    );
+    transient.on_delete = context.on_delete;
+    transient.on_withdraw = context.on_withdraw;
+    let (mut device, snapshot) = Device::load(store, transient)?;
+    device.follow_set(&own.current, &own.removed, &open);
+    // The device offers the descriptions of extension types among the readers
+    // as well (`spec/fields.md`, section 12.2).
+    for reader in context.readers.values() {
+        device.hold_description(reader);
+    }
+    let mut sent = device.pass_days_to(day_of(context.now))?;
+    let (value, more) = step(store, &mut device, &context.readers)?;
+    sent.extend(more);
+    // The node acknowledges the messages of other apps itself.
+    device.drop_app_acks();
+    device.save(store, &snapshot)?;
+    let passed = device.take_passed();
+    Ok((
+        value,
+        Stepped {
+            sent,
+            passed,
+            channels: device.into_transient().channels,
+        },
+    ))
+}
+
 impl<S: Store> AxtNode<S> {
     /// Whether another device of the app's set removed the app's key
     /// (`spec/keys.md`, section 5.3). A removed node signs nothing more: every call that
@@ -213,6 +307,24 @@ impl<S: Store> AxtNode<S> {
         self.removed
     }
 
+    /// What a step of the device of the app's own set needs of the node, taken before
+    /// the store's transaction begins.
+    pub(crate) fn device_context(&self) -> DeviceContext {
+        let on = |choice: DeleteWithLocalChanges| match choice {
+            DeleteWithLocalChanges::Delete => OnDelete::Delete,
+            DeleteWithLocalChanges::Keep => OnDelete::Keep,
+        };
+        DeviceContext {
+            seed: *self.signing_seed.as_bytes(),
+            public_key: self.public_key,
+            now: now_ms((self.clock)()),
+            channels: self.set.channels.clone(),
+            readers: self.readers.clone(),
+            on_delete: on(self.policy.delete_with_local_changes),
+            on_withdraw: on(self.policy.withdraw_policy()),
+        }
+    }
+
     /// Runs `step` on the device of the app's own set in one transaction of the store:
     /// the device as the store holds it, following the own set, what the step changes
     /// written back, and the messages it gives sent to the connected devices of the set
@@ -225,36 +337,19 @@ impl<S: Store> AxtNode<S> {
             &BTreeMap<String, TypeDescription>,
         ) -> Result<(T, Vec<Vec<u8>>), Error>,
     ) -> Result<T, Error> {
-        let seed = SigningSeed::new(*self.signing_seed.as_bytes());
-        let now = now_ms((self.clock)());
-        let channels = self.set.channels.clone();
-        let open: BTreeSet<Key> = channels
-            .iter()
-            .filter(|(_, c)| c.is_open())
-            .map(|(k, _)| *k)
-            .collect();
-        let readers = &self.readers;
-        let public_key = self.public_key;
-        let (value, sent, passed, channels) = self.store.transaction(|store| {
-            let own = load_own_set(store, &public_key)?;
-            if own.removed.contains(&public_key) {
-                return Err(removed());
-            }
-            let (mut device, snapshot) = Device::load(store, Transient::live(seed, now, channels))?;
-            device.follow_set(&own.current, &own.removed, &open);
-            // The device offers the descriptions of extension types among the readers
-            // as well (`spec/fields.md`, section 12.2).
-            for reader in readers.values() {
-                device.hold_description(reader);
-            }
-            let (value, sent) = step(store, &mut device, readers)?;
-            device.save(store, &snapshot)?;
-            let passed = device.take_passed();
-            Ok((value, sent, passed, device.into_transient().channels))
-        })?;
-        self.set.channels = channels;
-        self.set.route(sent, passed);
+        let context = self.device_context();
+        let (value, stepped) = self
+            .store
+            .transaction(|store| in_device(store, &context, step))?;
+        self.stepped(stepped);
         Ok(value)
+    }
+
+    /// After the transaction of a step of the device is committed: its channels, and
+    /// the messages it gives sent to the connected devices of the set.
+    pub(crate) fn stepped(&mut self, stepped: Stepped) {
+        self.set.channels = stepped.channels;
+        self.set.route(stepped.sent, stepped.passed);
     }
 
     /// Whether `key` is a current device of the app's own set other than its own.
@@ -267,8 +362,8 @@ impl<S: Store> AxtNode<S> {
     /// messages go to `outbox`: its chain and `MANIFEST` go first (`spec/protocol.md`,
     /// section 3.1), then the kept manifests of the other devices of the set and what is
     /// due for it (`spec/sync.md`, sections 7.2, 10.3 and 13.2). Gives the number of the
-    /// connection, for [`AxtNode::close_sibling`]; a later connection to `peer` takes the
-    /// place of an earlier one.
+    /// connection, for [`AxtNode::close_sibling`]; messages go to the newest open
+    /// connection to `peer`.
     pub(crate) fn open_sibling(
         &mut self,
         peer: Key,
@@ -282,7 +377,11 @@ impl<S: Store> AxtNode<S> {
         }
         let number = self.set.last.saturating_add(1);
         self.set.last = number;
-        self.set.outboxes.insert(peer, (number, outbox));
+        self.set
+            .outboxes
+            .entry(peer)
+            .or_default()
+            .push((number, outbox));
         self.set.channels.insert(peer, Channel::opened());
         let opened = self.device_step(|_, device, _| Ok(((), device.connected(&peer)?)));
         if let Err(e) = opened {
@@ -294,16 +393,21 @@ impl<S: Store> AxtNode<S> {
 
     /// The live connection `number` to the device `peer` of the app's own set has
     /// ended: what is due for it waits for the next one (`spec/sync.md`, section 10.3).
-    /// Nothing changes when a later connection to `peer` has taken its place.
+    /// Messages go to the newest open connection to a device: when the newest ends while
+    /// an earlier one is open, that one takes its place, as one that has just opened.
     pub(crate) fn close_sibling(&mut self, peer: &Key, number: u64) {
-        if self
-            .set
-            .outboxes
-            .get(peer)
-            .is_some_and(|(n, _)| *n == number)
-        {
+        let Some(outboxes) = self.set.outboxes.get_mut(peer) else {
+            return;
+        };
+        let newest = outboxes.last().is_some_and(|(n, _)| *n == number);
+        outboxes.retain(|(n, _)| *n != number);
+        if outboxes.is_empty() {
             self.set.outboxes.remove(peer);
             self.set.channels.remove(peer);
+        } else if newest {
+            self.set.channels.insert(*peer, Channel::opened());
+            // A failed step leaves what is due for the next one.
+            let _ = self.device_step(|_, device, _| Ok(((), device.connected(peer)?)));
         }
     }
 
@@ -333,25 +437,50 @@ impl<S: Store> AxtNode<S> {
         callbacks: &mut Callbacks<S>,
     ) -> Result<(), Error> {
         let own_name = hex(&self.public_key);
+        let policy = self.policy;
         let mut rejected = false;
         let result = self.device_step(|store, device, readers| {
             let id = change_of_record(m);
+            let layer = change_of_layer(m);
+            let forwarded = forwarded(m);
             let before = id.as_deref().and_then(|id| device.record(id).cloned());
+            let layer_before = layer
+                .as_ref()
+                .and_then(|(origin, id)| layer_before(device, readers, (origin, id)));
             let receipt = device.receive(m, Some(peer))?;
             let mut sent = receipt.sent;
-            if let (Some(id), Some(_)) = (&id, receipt.outcome)
-                && let Some(after) = device.record(id)
-            {
-                let reader = readers.get(&after.type_name);
-                let change = record_change(&own_name, id, before.as_ref(), after, || {
-                    record_value(after, device, reader)
-                });
-                if let Some(change) = change
-                    && let Err(e) = (callbacks.on_record)(store, change)
+            let app = || -> Result<(), Error> {
+                if let (Some(id), Some(_)) = (&id, receipt.outcome)
+                    && let Some(after) = device.record(id)
                 {
-                    rejected = matches!(e, Error::Axt { .. });
-                    return Err(e);
+                    let reader = readers.get(&after.type_name);
+                    let change = record_change(&own_name, id, before.as_ref(), after, || {
+                        record_value(after, device, reader)
+                    });
+                    if let Some(change) = change {
+                        (callbacks.on_record)(store, change)?;
+                    }
                 }
+                // A message of another app that a sibling forwarded goes through the
+                // node's own path (`spec/sync.md`, section 19.1).
+                if let (Some((raw, text)), Some("APPLIED")) = (&forwarded, receipt.outcome) {
+                    take_forwarded(store, readers, &policy, callbacks, (raw, text.as_deref()))?;
+                }
+                if let (Some((origin, id)), Some(_)) = (&layer, receipt.outcome) {
+                    layer_changed(
+                        store,
+                        device,
+                        readers,
+                        callbacks,
+                        (origin, id),
+                        layer_before,
+                    )?;
+                }
+                Ok(())
+            };
+            if let Err(e) = app() {
+                rejected = matches!(e, Error::Axt { .. });
+                return Err(e);
             }
             sent.extend(device.flush_acks()?);
             Ok(((), sent))

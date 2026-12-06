@@ -15,13 +15,22 @@ use crate::node::{OutgoingRecord, RecordChangeKind};
 
 const ID: &str = "3f2c8a5e-9b1d-4c7e-8a6f-2d4b5c6e7f80";
 
-/// Times short enough for a test.
+/// Times short enough for a test. The idle wait is as long as the tests' own waits: on a
+/// busy machine the PING frames of a live connection can come later than a short one, and
+/// the connection would close while a test still waits for what it carries.
 const FAST: Timing = Timing {
     open: Duration::from_secs(5),
     manifest: Duration::from_secs(5),
     ping: Duration::from_millis(100),
-    idle: Duration::from_millis(400),
+    idle: Duration::from_secs(10),
     tick: Duration::from_millis(10),
+};
+
+/// Times with a short idle wait, for the test of the PING frames that keep a connection
+/// open.
+const SHORT_IDLE: Timing = Timing {
+    idle: Duration::from_millis(400),
+    ..FAST
 };
 
 type Node = Arc<Mutex<AxtNode<MemoryStore>>>;
@@ -362,15 +371,16 @@ fn an_offer_before_the_key_is_accepted_waits_for_it() {
 #[test]
 fn a_connection_stays_open_by_its_pings_and_closes_when_the_other_end_goes() {
     let (a, b) = nodes();
-    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", false, FAST).unwrap();
+    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", false, SHORT_IDLE).unwrap();
     let address = listener.local_addr().unwrap();
     let b_key = TestKey::named("node b").public;
     let got = Got::default();
-    let to_b = AxtNode::connect_with(&a, &code(b_key, address), callbacks(&got), FAST).unwrap();
+    let to_b =
+        AxtNode::connect_with(&a, &code(b_key, address), callbacks(&got), SHORT_IDLE).unwrap();
     let from_a = listener.accept(callbacks(&got)).unwrap();
     wait_for(&to_b, |e| matches!(e, ConnectionEvent::Ready).then_some(()));
     // Three times the idle wait, kept open by PING frames alone.
-    std::thread::sleep(FAST.idle * 3);
+    std::thread::sleep(SHORT_IDLE.idle * 3);
     assert!(!to_b.is_closed());
     assert!(!from_a.is_closed());
     from_a.close();
@@ -1032,6 +1042,473 @@ fn a_device_offers_its_sibling_the_descriptions_of_the_extension_types() {
     assert_eq!(held.fingerprint().0, cat.fingerprint().0);
     drop(b_node);
 
+    to_a.close();
+    closed(&to_a);
+}
+
+/// Another app, "node c", that sends memos.
+fn other_app() -> Node {
+    Arc::new(Mutex::new(open(
+        "node c",
+        manifest("Sender", &["org.example.Memo"]),
+        vec![memo()],
+    )))
+}
+
+/// A live connection from the other app `c` to the device `a` of the set, whose user
+/// accepts c's key and c's offer of memos; `to_a` of c and `from_c` of a.
+fn connect_app(
+    a: &Node,
+    c: &Node,
+    a_got: &Got,
+) -> (Connection<MemoryStore>, Connection<MemoryStore>) {
+    let listener = AxtNode::listen_with(a, "127.0.0.1:0", false, FAST).unwrap();
+    let address = listener.local_addr().unwrap();
+    let a_key = TestKey::named("node a").public;
+    let to_a =
+        AxtNode::connect_with(c, &code(a_key, address), callbacks(&Got::default()), FAST).unwrap();
+    let from_c = listener.accept(callbacks(a_got)).unwrap();
+    wait_for(&from_c, |e| {
+        matches!(e, ConnectionEvent::KeyUnknown { .. }).then_some(())
+    });
+    from_c.accept_key().unwrap();
+    wait_for(&to_a, |e| matches!(e, ConnectionEvent::Ready).then_some(()));
+    memos_accepted(&to_a, &from_c);
+    (to_a, from_c)
+}
+
+/// The next acknowledgement that `connection` gets.
+fn acknowledged(connection: &Connection<MemoryStore>) -> (String, i64, Outcome) {
+    wait_for(connection, |e| match e {
+        ConnectionEvent::Acknowledged {
+            id,
+            version,
+            outcome,
+        } => Some((id.clone(), *version, *outcome)),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_record_of_another_app_reaches_the_other_device_of_the_set_and_the_owners_changes_follow() {
+    let (a, b) = set_of_two();
+    let c = other_app();
+    let (a_got, b_got) = (Got::default(), Got::default());
+    let (to_a, _from_b) = connect_set(&a, &b, &a_got, &b_got);
+    let (c_to_a, _a_from_c) = connect_app(&a, &c, &a_got);
+    let c_name = crate::value::hex(&TestKey::named("node c").public);
+
+    // C sends a memo to A; A answers for the set, and B gets it from A in a FORWARD.
+    let memo = memo();
+    c_to_a
+        .send(&[OutgoingRecord::new(ID, &memo, memo_value("milk", "two"))])
+        .unwrap();
+    assert_eq!(acknowledged(&c_to_a).2, Outcome::Applied);
+    assert_eq!(next_change(&a_got).sender, c_name);
+    let forwarded = next_change(&b_got);
+    assert_eq!(forwarded.sender, c_name);
+    assert_eq!(forwarded.id, ID);
+    assert_eq!(forwarded.outcome, Outcome::Applied);
+    assert_eq!(forwarded.kind, RecordChangeKind::Changed);
+    assert_eq!(forwarded.type_name.as_deref(), Some("org.example.Memo"));
+    assert_eq!(forwarded.value, Some(memo_value("milk", "two")));
+    // C is a known sender on B too, without a question, and the record is C's there.
+    let b_store = b.lock().unwrap().store().data.clone();
+    assert!(b_store.contains_key(&format!("sender/{c_name}")));
+    assert!(b_store.contains_key(&format!("record/{c_name}/{ID}")));
+
+    // The owner changes the received record on A, and B shows it.
+    a.lock()
+        .unwrap()
+        .change_received(&c_name, ID, &memo_value("milk", "ten"))
+        .unwrap();
+    let changed = next_change(&b_got);
+    assert_eq!(changed.sender, c_name);
+    assert_eq!(
+        (changed.kind, changed.outcome),
+        (RecordChangeKind::Changed, Outcome::Applied)
+    );
+    assert_eq!(changed.value, Some(memo_value("milk", "ten")));
+
+    // The owner deletes it on A, and B shows that too.
+    a.lock().unwrap().delete_received(&c_name, ID).unwrap();
+    let deleted = next_change(&b_got);
+    assert_eq!(deleted.sender, c_name);
+    assert_eq!(
+        (deleted.kind, deleted.value),
+        (RecordChangeKind::Deleted, None)
+    );
+    // A sender or a record the library does not know is refused.
+    assert_eq!(
+        a.lock()
+            .unwrap()
+            .delete_received("nobody", ID)
+            .unwrap_err()
+            .code(),
+        Some(crate::ErrorCode::RecordIdInvalid)
+    );
+    assert!(a_got.lock().unwrap().is_empty());
+
+    c_to_a.close();
+    closed(&c_to_a);
+    to_a.close();
+    closed(&to_a);
+}
+
+#[test]
+fn a_record_of_another_apps_file_reaches_the_other_device_of_the_set() {
+    let (a, b) = set_of_two();
+    let c = other_app();
+    let (a_got, b_got) = (Got::default(), Got::default());
+    let (to_a, _from_b) = connect_set(&a, &b, &a_got, &b_got);
+    let c_name = crate::value::hex(&TestKey::named("node c").public);
+    let a_key = TestKey::named("node a").public;
+
+    let memo = memo();
+    let file = c
+        .lock()
+        .unwrap()
+        .write_file(
+            &[OutgoingRecord::new(ID, &memo, memo_value("milk", "two"))],
+            Some(&a_key),
+            false,
+        )
+        .unwrap();
+    let mut a_node = a.lock().unwrap();
+    let preview = a_node.inspect(&file).unwrap();
+    let result = a_node
+        .apply(&preview, true, |_, _| Ok(()), |_, _, _| Ok(None))
+        .unwrap();
+    drop(a_node);
+    assert_eq!(result.records[0].result.as_str(), "APPLIED");
+
+    let forwarded = next_change(&b_got);
+    assert_eq!(forwarded.sender, c_name);
+    assert_eq!(forwarded.id, ID);
+    assert_eq!(forwarded.kind, RecordChangeKind::Changed);
+    assert_eq!(forwarded.value, Some(memo_value("milk", "two")));
+
+    to_a.close();
+    closed(&to_a);
+}
+
+#[test]
+fn a_stale_of_another_app_gives_a_new_state_stamp_that_reaches_the_sibling() {
+    let (a, b) = set_of_two();
+    let c = other_app();
+    let (a_got, b_got) = (Got::default(), Got::default());
+    let state_of = |node: &Node| {
+        crate::siblings::read_record(node.lock().unwrap().store(), ID)
+            .unwrap()
+            .unwrap()
+    };
+
+    // A creates a record of the set, and B has it.
+    let (to_a, _from_b) = connect_set(&a, &b, &a_got, &b_got);
+    a.lock()
+        .unwrap()
+        .create(ID, &memo(), &memo_value("milk", "two"))
+        .unwrap();
+    next_change(&b_got);
+    to_a.close();
+    closed(&to_a);
+
+    // Apart from A, B changes it and sends C a file under its higher state stamp.
+    b.lock()
+        .unwrap()
+        .change(ID, &memo_value("milk", "three"))
+        .unwrap();
+    let higher = state_of(&b).full.state.state_stamp.unwrap();
+    let c_key = TestKey::named("node c").public;
+    let file = b
+        .lock()
+        .unwrap()
+        .write_file(
+            &[OutgoingRecord::new(
+                ID,
+                &memo(),
+                memo_value("milk", "three"),
+            )],
+            Some(&c_key),
+            false,
+        )
+        .unwrap();
+    let mut c_node = c.lock().unwrap();
+    let preview = c_node.inspect(&file).unwrap();
+    c_node
+        .apply(&preview, true, |_, _| Ok(()), |_, _, _| Ok(None))
+        .unwrap();
+    drop(c_node);
+
+    // C knows A and B as one sender, by the chain of the set.
+    c.lock()
+        .unwrap()
+        .live_chain(&crate::device_sets::fixtures::device_add(
+            &TestKey::named("node a"),
+            &TestKey::named("node b"),
+        ))
+        .unwrap();
+    let a_key = TestKey::named("node a").public;
+    assert_eq!(
+        c.lock().unwrap().key_state(&a_key).unwrap(),
+        crate::device_sets::KeyState::Current
+    );
+
+    // A sends C its older state; C reports STALE with B's version.
+    let listener = AxtNode::listen_with(&c, "127.0.0.1:0", false, FAST).unwrap();
+    let address = listener.local_addr().unwrap();
+    let to_c = AxtNode::connect_with(&a, &code(c_key, address), callbacks(&a_got), FAST).unwrap();
+    let from_a = listener.accept(callbacks(&Got::default())).unwrap();
+    wait_for(&to_c, |e| matches!(e, ConnectionEvent::Ready).then_some(()));
+    memos_accepted(&to_c, &from_a);
+    let lower = state_of(&a).full.state.state_stamp.unwrap();
+    assert!(lower < higher);
+    let memo = memo();
+    let record = [OutgoingRecord::new(ID, &memo, memo_value("milk", "two"))];
+    to_c.send(&record).unwrap();
+    assert_eq!(acknowledged(&to_c), (ID.to_owned(), lower, Outcome::Stale));
+
+    // A takes a new state stamp above it, and its next send carries it.
+    let stamp = state_of(&a).full.state.state_stamp.unwrap();
+    assert!(stamp > higher);
+    to_c.send(&record).unwrap();
+    assert_eq!(
+        acknowledged(&to_c),
+        (ID.to_owned(), stamp, Outcome::Applied)
+    );
+    to_c.close();
+    closed(&to_c);
+
+    // The new state stamp reaches B in a CHANGE in their next connection.
+    let (to_a, _from_b) = connect_set(&a, &b, &a_got, &b_got);
+    for _ in 0..1000 {
+        if state_of(&b).sibling_stamp >= Some(stamp) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(state_of(&b).sibling_stamp >= Some(stamp));
+    to_a.close();
+    closed(&to_a);
+}
+
+/// What the device of the set in `node` keeps of the senders of other apps: their chain
+/// messages and the keys of their kept manifests.
+fn kept_of_others(node: &Node) -> (Vec<Vec<u8>>, Vec<[u8; 32]>) {
+    let data = node.lock().unwrap().store().data.clone();
+    let (mut chain, mut manifests) = (Vec::new(), Vec::new());
+    for (_, bytes) in data.iter().filter(|(k, _)| k.starts_with("set/sender/")) {
+        let sender: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        for message in sender["chain"].as_array().unwrap() {
+            chain.push(serde_json::from_value(message.clone()).unwrap());
+        }
+        for pair in sender["manifests"].as_array().unwrap() {
+            manifests.push(serde_json::from_value(pair[0].clone()).unwrap());
+        }
+    }
+    (chain, manifests)
+}
+
+/// Waits up to ten seconds until `done` holds for what `node` keeps of other apps.
+fn kept_until(node: &Node, done: impl Fn(&(Vec<Vec<u8>>, Vec<[u8; 32]>)) -> bool) {
+    for _ in 0..1000 {
+        if done(&kept_of_others(node)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("not kept in time: {:?}", kept_of_others(node));
+}
+
+#[test]
+fn a_manifest_of_a_removed_key_does_not_reach_the_sibling() {
+    use crate::device_sets::fixtures::{device_add, device_remove};
+    let (a, b) = set_of_two();
+    let (a_got, b_got) = (Got::default(), Got::default());
+    let (to_a, _from_b) = connect_set(&a, &b, &a_got, &b_got);
+    let (c, d) = (TestKey::named("node c"), TestKey::named("node d"));
+    let a_key = TestKey::named("node a").public;
+
+    // A knows the other app with its keys c and d.
+    {
+        let mut a = a.lock().unwrap();
+        a.accept_sender(c.public, &[]).unwrap();
+        a.live_chain(&device_add(&c, &d)).unwrap();
+    }
+    // A MANIFEST that c signed.
+    let c_manifest = other_app()
+        .lock()
+        .unwrap()
+        .live_app(a_key)
+        .unwrap()
+        .manifest_message()
+        .unwrap();
+
+    // d connects to A; its own MANIFEST reaches B.
+    let d_node = Arc::new(Mutex::new(open(
+        "node d",
+        manifest("Sender", &["org.example.Memo"]),
+        vec![memo()],
+    )));
+    let listener = AxtNode::listen_with(&a, "127.0.0.1:0", false, FAST).unwrap();
+    let address = listener.local_addr().unwrap();
+    let d_to_a = AxtNode::connect_with(
+        &d_node,
+        &code(a_key, address),
+        callbacks(&Got::default()),
+        FAST,
+    )
+    .unwrap();
+    let from_d = listener.accept(callbacks(&a_got)).unwrap();
+    wait_for(&d_to_a, |e| {
+        matches!(e, ConnectionEvent::Ready).then_some(())
+    });
+    kept_until(&b, |(_, manifests)| manifests.contains(&d.public));
+
+    // In d's connection, d removes c, then c's MANIFEST comes, then a memo of d: the
+    // memo reaches B after the MANIFEST of the removed key, which does not.
+    memos_accepted(&d_to_a, &from_d);
+    {
+        let mut inner = lock(&d_to_a.inner);
+        inner.outgoing.push_back(device_remove(&d, &c));
+        inner.outgoing.push_back(c_manifest);
+    }
+    let memo = memo();
+    d_to_a
+        .send(&[OutgoingRecord::new(ID, &memo, memo_value("milk", "two"))])
+        .unwrap();
+    assert_eq!(next_change(&b_got).id, ID);
+    assert_eq!(
+        a.lock().unwrap().key_state(&c.public).unwrap(),
+        crate::device_sets::KeyState::Removed
+    );
+    assert!(!kept_of_others(&b).1.contains(&c.public));
+
+    d_to_a.close();
+    closed(&d_to_a);
+    to_a.close();
+    closed(&to_a);
+}
+
+#[test]
+fn the_chain_of_a_first_contact_reaches_the_sibling_only_once_its_key_is_accepted() {
+    use crate::device_sets::fixtures::device_add;
+    let (a, b) = set_of_two();
+    let (a_got, b_got) = (Got::default(), Got::default());
+    let (to_a, _from_b) = connect_set(&a, &b, &a_got, &b_got);
+    let c = other_app();
+    let (c_key, e) = (TestKey::named("node c"), TestKey::named("node e"));
+    let a_key = TestKey::named("node a").public;
+    let add = device_add(&c_key, &e);
+
+    // C connects to A, a first contact, and sends a chain message before A's user decides.
+    let first_contact = |accept: bool| {
+        let listener = AxtNode::listen_with(&a, "127.0.0.1:0", false, FAST).unwrap();
+        let address = listener.local_addr().unwrap();
+        let c_to_a =
+            AxtNode::connect_with(&c, &code(a_key, address), callbacks(&Got::default()), FAST)
+                .unwrap();
+        let from_c = listener.accept(callbacks(&a_got)).unwrap();
+        wait_for(&from_c, |e| {
+            matches!(e, ConnectionEvent::KeyUnknown { .. }).then_some(())
+        });
+        lock(&c_to_a.inner).outgoing.push_back(add.clone());
+        // Nothing of C reaches B while the user decides.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(kept_of_others(&b), (Vec::new(), Vec::new()));
+        if accept {
+            from_c.accept_key().unwrap();
+            kept_until(&b, |(chain, manifests)| {
+                chain.contains(&add) && manifests.contains(&c_key.public)
+            });
+        }
+        c_to_a.close();
+        closed(&c_to_a);
+    };
+
+    // The user declines: the connection closes without an answer, and nothing reaches B.
+    first_contact(false);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(kept_of_others(&b), (Vec::new(), Vec::new()));
+
+    // The user accepts: C's chain and then its MANIFEST reach B.
+    first_contact(true);
+
+    to_a.close();
+    closed(&to_a);
+}
+
+#[test]
+fn the_chain_messages_of_a_known_sender_reach_the_sibling_also_of_a_removed_key() {
+    use crate::device_sets::fixtures::{device_add, device_remove};
+    let (a, b) = set_of_two();
+    let (a_got, b_got) = (Got::default(), Got::default());
+    let (to_a, _from_b) = connect_set(&a, &b, &a_got, &b_got);
+    let (c, d, e) = (
+        TestKey::named("node c"),
+        TestKey::named("node d"),
+        TestKey::named("node e"),
+    );
+    let a_key = TestKey::named("node a").public;
+
+    // A knows the other app with its key c current and d removed: d added c, and c
+    // removed d.
+    let (d_adds_c, c_removes_d) = (device_add(&d, &c), device_remove(&c, &d));
+    {
+        let mut a = a.lock().unwrap();
+        a.accept_sender(d.public, &[]).unwrap();
+        a.live_chain(&d_adds_c).unwrap();
+        a.live_chain(&c_removes_d).unwrap();
+        assert_eq!(
+            a.key_state(&d.public).unwrap(),
+            crate::device_sets::KeyState::Removed
+        );
+    }
+
+    // c connects to A, a known sender, with no question.
+    let c_node = other_app();
+    let listener = AxtNode::listen_with(&a, "127.0.0.1:0", false, FAST).unwrap();
+    let address = listener.local_addr().unwrap();
+    let c_to_a = AxtNode::connect_with(
+        &c_node,
+        &code(a_key, address),
+        callbacks(&Got::default()),
+        FAST,
+    )
+    .unwrap();
+    let _from_c = listener.accept(callbacks(&a_got)).unwrap();
+    wait_for(&c_to_a, |e| {
+        matches!(e, ConnectionEvent::Ready).then_some(())
+    });
+
+    // The chain message that the removed key d signed reaches B, and so does the
+    // removal that the current key c signed after it.
+    {
+        let mut inner = lock(&c_to_a.inner);
+        inner.outgoing.push_back(d_adds_c.clone());
+        inner.outgoing.push_back(c_removes_d.clone());
+    }
+    kept_until(&b, |(chain, _)| {
+        chain == &[d_adds_c.clone(), c_removes_d.clone()]
+    });
+
+    // A removal that the current key c signs of a key that A takes in this connection
+    // reaches B as well.
+    let (c_adds_e, c_removes_e) = (device_add(&c, &e), device_remove(&c, &e));
+    {
+        let mut inner = lock(&c_to_a.inner);
+        inner.outgoing.push_back(c_adds_e.clone());
+        inner.outgoing.push_back(c_removes_e.clone());
+    }
+    kept_until(&b, |(chain, _)| chain.contains(&c_removes_e));
+    assert!(kept_of_others(&b).0.contains(&c_adds_e));
+    assert_eq!(
+        a.lock().unwrap().key_state(&e.public).unwrap(),
+        crate::device_sets::KeyState::Removed
+    );
+
+    c_to_a.close();
+    closed(&c_to_a);
     to_a.close();
     closed(&to_a);
 }

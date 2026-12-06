@@ -519,7 +519,6 @@ pub(crate) fn record_message(
 }
 
 /// What a device keeps and does after `STALE` with a receiver's version (section 5.3).
-#[cfg(feature = "conformance")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AfterStale {
     pub(crate) highest: i64,
@@ -531,7 +530,6 @@ pub(crate) struct AfterStale {
 }
 
 /// The record of a `STALE` with a receiver's version, as section 5.3 needs it.
-#[cfg(feature = "conformance")]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Stale {
     pub(crate) receiver_version: i64,
@@ -548,7 +546,6 @@ pub(crate) struct Stale {
 }
 
 /// What a device does after `STALE` with a receiver's version (section 5.3).
-#[cfg(feature = "conformance")]
 pub(crate) fn stale(s: Stale, now_ms: i64, highest: i64, r: u16) -> AfterStale {
     let highest = highest.max(s.receiver_version);
     let known = s.state_stamp.unwrap_or(0).max(s.sibling_stamp.unwrap_or(0));

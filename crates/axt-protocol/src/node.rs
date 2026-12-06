@@ -13,7 +13,11 @@ use sha2::{Digest, Sha256};
 pub(crate) mod extensions;
 mod join;
 mod live;
+mod others;
 mod set;
+
+use others::take_in_device;
+use set::in_device;
 
 pub(crate) use set::SetLinks;
 
@@ -411,9 +415,13 @@ impl<S: Store> AxtNode<S> {
     /// [`RecordChange::id`] is the id as the sender wrote it), or `None` for one its user
     /// deleted, by which the library finds its user's own changes.
     ///
-    /// A file whose sender is the app's own key holds records of the app's own set,
-    /// which are never kept as records of a sender: each is [`RecordResult::Ignored`],
-    /// and nothing of the file is applied.
+    /// A file whose sender is the app's own key or another device of its set holds
+    /// records of the app's own set, which are never kept as records of a sender
+    /// (`spec/sync.md`, section 13.4): the library takes a `DATA` of a record of the set
+    /// it holds no state of, [`RecordResult::Outcome`] with [`Outcome::Applied`], and
+    /// nothing else of the file, [`RecordResult::Ignored`]; `on_record` gets none of
+    /// them. The messages of another app's file go to the other devices of the app's own
+    /// set as well.
     ///
     /// # Errors
     ///
@@ -427,6 +435,8 @@ impl<S: Store> AxtNode<S> {
         mut on_record: impl FnMut(&mut S, RecordChange) -> Result<(), Error>,
         mut current_value: impl FnMut(&S, &str, &str) -> Result<Option<Value>, Error>,
     ) -> Result<FileResult, Error> {
+        let context = self.device_context();
+        let mut stepped = None;
         let Self {
             store,
             public_key,
@@ -443,26 +453,44 @@ impl<S: Store> AxtNode<S> {
             let of_own_set = own.current.contains(&key);
             if of_own_set || own.removed.contains(&key) {
                 // A file of the app's own set: its records are records of the set, never
-                // records received from a sender, and the library does not take them
-                // (`spec/sync.md`, section 13.4). A removed device of the set signs
-                // nothing the app takes.
+                // records received from a sender (`spec/sync.md`, section 13.4). A
+                // removed device of the set signs nothing the app takes.
                 save_senders(store, &receiver)?;
-                let result = if of_own_set {
-                    RecordResult::Ignored
-                } else {
-                    RecordResult::SenderRemoved
-                };
+                let mut taken = vec![false; file.records.len()];
+                if of_own_set && !own.removed.contains(public_key) {
+                    let ((), done) = in_device(store, &context, |_, device, _| {
+                        let mut sent = Vec::new();
+                        for (message, took) in file.records.iter().zip(taken.iter_mut()) {
+                            let Some(writer) = file.writer_of(message) else {
+                                continue;
+                            };
+                            let m = encode_message(&message.envelope)?;
+                            let (yes, more) = device.file_record(&m, writer.schema_text())?;
+                            *took = yes;
+                            sent.extend(more);
+                        }
+                        Ok(((), sent))
+                    })?;
+                    stepped = Some(done);
+                }
                 return Ok(FileResult {
                     accepted: true,
                     records: file
                         .records
                         .iter()
-                        .map(|message| {
+                        .zip(taken)
+                        .map(|(message, took)| {
                             let (id, version) = message.record();
                             FileRecordResult {
                                 id: id.to_owned(),
                                 version,
-                                result,
+                                result: if !of_own_set {
+                                    RecordResult::SenderRemoved
+                                } else if took {
+                                    RecordResult::Outcome(Outcome::Applied)
+                                } else {
+                                    RecordResult::Ignored
+                                },
                             }
                         })
                         .collect(),
@@ -571,11 +599,28 @@ impl<S: Store> AxtNode<S> {
                     )?;
                 }
             }
+            // The device of the set keeps the file's chain, its MANIFEST and the records
+            // applied, and forwards them to its siblings (`spec/sync.md`, section 17.2).
+            if receiver.current_sender_of(&key).is_some() {
+                let mut messages: Vec<(Vec<u8>, Option<String>)> =
+                    file.chain.iter().map(|m| (m.clone(), None)).collect();
+                messages.extend(file.manifest_message.clone().map(|m| (m, None)));
+                for (message, read) in file.records.iter().zip(&results) {
+                    if read.applied.is_some() {
+                        let text = file.writer_of(message).map(|w| w.schema_text().to_owned());
+                        messages.push((encode_message(&message.envelope)?, text));
+                    }
+                }
+                stepped = take_in_device(store, &context, &messages, true)?;
+            }
             Ok(FileResult {
                 accepted: true,
                 records: results.into_iter().map(|read| read.result).collect(),
             })
         })?;
+        if let Some(stepped) = stepped {
+            self.stepped(stepped);
+        }
         // The file's chain may remove the app's key (`spec/keys.md`, section 5.3).
         self.removed = self.is_removed()?;
         Ok(result)
@@ -2577,6 +2622,10 @@ pub(crate) mod tests {
         assert!(!preview.first_contact);
         let result = read_preview(&mut node, &preview, true, &Held::default()).unwrap();
         assert!(result.accepted);
+        // A record of the set the library holds no state of is taken as one of the set
+        // (`spec/sync.md`, section 13.4); the same file again brings nothing new.
+        assert_eq!(results(&result), ["APPLIED"]);
+        let result = read_preview(&mut node, &preview, true, &Held::default()).unwrap();
         assert_eq!(results(&result), ["IGNORED"]);
         let own = hex(&node.public_key());
         assert!(
@@ -2632,7 +2681,7 @@ pub(crate) mod tests {
         assert!(!preview.first_contact);
         let result = read_preview(&mut node, &preview, false, &Held::default()).unwrap();
         assert!(result.accepted);
-        assert_eq!(results(&result), ["IGNORED"]);
+        assert_eq!(results(&result), ["APPLIED"]);
         let own_set = read_json(node.store(), "own_set").unwrap().unwrap();
         assert_eq!(own_set["current"].as_array().unwrap().len(), 2);
         assert!(
@@ -2644,7 +2693,7 @@ pub(crate) mod tests {
         let preview = node.inspect(&plain).unwrap();
         assert!(!preview.first_contact);
         let result = read_preview(&mut node, &preview, false, &Held::default()).unwrap();
-        assert_eq!(results(&result), ["IGNORED"]);
+        assert_eq!(results(&result), ["APPLIED"]);
         // A device that b adds is of the set too; once removed, it signs nothing taken.
         let file = file_with_chain(&c, &[device_add(&b, &c), device_remove(&a, &c)], "z");
         let preview = node.inspect(&file).unwrap();

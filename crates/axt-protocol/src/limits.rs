@@ -88,10 +88,8 @@ pub(crate) const SYNC_CHANGE_FIELD_NAME: usize = 512;
 pub(crate) const SYNC_CHANGE_TYPE: usize = 512;
 /// `transports.holding`: how long a relay holds a message, in seconds, after which a
 /// sender sends a message without an outcome again.
-#[cfg(feature = "conformance")]
 pub(crate) const TRANSPORTS_HOLDING: i64 = 1_209_600;
 /// `transports.longest_holding`: the longest holding time of a relay, in seconds.
-#[cfg(feature = "conformance")]
 pub(crate) const TRANSPORTS_LONGEST_HOLDING: i64 = 1_296_000;
 /// `shares.proposal_fields`: the most entries of `fields` in one `PROPOSAL`.
 pub(crate) const SHARES_PROPOSAL_FIELDS: usize = 4096;
