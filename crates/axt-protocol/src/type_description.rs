@@ -103,6 +103,50 @@ impl TypeDescription {
     pub fn to_json(&self) -> Json {
         self.datum.to_json()
     }
+
+    /// The Avro binary encoding of `value` as one datum of the derived schema, without a
+    /// single-object header; [`TypeDescription::decode`] reads it back.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::ValueInvalid`] for a value that is no datum of the type.
+    pub fn encode(&self, value: &Value) -> Result<Vec<u8>, Error> {
+        self.schema
+            .encode_datum(value)
+            .map_err(|e| Error::axt(ErrorCode::ValueInvalid, e))
+    }
+
+    /// Decodes `bytes`, one datum of the derived schema in the Avro binary encoding that
+    /// fills them exactly, as [`TypeDescription::encode`] writes it.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::Undecodable`] for bytes that are no such datum.
+    pub fn decode(&self, bytes: &[u8]) -> Result<Value, Error> {
+        self.schema
+            .decode_datum(bytes)
+            .map_err(|e| Error::axt(ErrorCode::Undecodable, e))
+    }
+
+    /// Decodes `bytes` that [`TypeDescription::encode`] of `writer`, another version of
+    /// the type, wrote, and reads the value as this type by Avro 1.12 schema resolution,
+    /// such as with the default of a field that `writer` lacks.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::DoesNotResolve`] when the schema of `writer` does not resolve to this
+    /// one, and [`ErrorCode::Undecodable`] for bytes that are no datum of `writer` or a
+    /// value that this type cannot hold.
+    pub fn decode_from(&self, bytes: &[u8], writer: &TypeDescription) -> Result<Value, Error> {
+        let resolution = writer
+            .schema
+            .resolution(&self.schema)
+            .map_err(|e| Error::axt(ErrorCode::DoesNotResolve, e))?;
+        writer
+            .schema
+            .decode_datum_as(&resolution, bytes)
+            .map_err(|e| Error::axt(ErrorCode::Undecodable, e))
+    }
 }
 
 #[cfg(test)]
@@ -155,6 +199,75 @@ mod tests {
         assert_eq!(t.name(), "com.example.T");
         let e = TypeDescription::from_json_text("{").unwrap_err();
         assert_eq!(e.code(), Some(ErrorCode::DescriptionInvalid));
+    }
+
+    /// com.example.Memo of `version`, with a text and the further `fields`.
+    fn memo(version: i64, fields: Vec<Json>) -> TypeDescription {
+        let mut all = vec![json!({"name": "text", "doc": "The text.", "texts": {},
+            "required": true, "kind": {"axt.StringField": {}}})];
+        all.extend(fields);
+        TypeDescription::from_json(&json!({
+            "name": "memo", "doc": "A memo.", "texts": {},
+            "kind": {"axt.ObjectField": {"name": "com.example.Memo", "version": version,
+                "fields": all}},
+        }))
+        .unwrap()
+    }
+
+    fn memo_value(fields: Vec<(&str, Value)>) -> Value {
+        Value::Record(fields.into_iter().map(|(n, v)| (n.to_owned(), v)).collect())
+    }
+
+    #[test]
+    fn a_value_goes_to_its_bytes_and_back() {
+        let t = TypeDescription::from_json(&json()).unwrap();
+        let value = memo_value(vec![
+            ("data", Value::Bytes(vec![0, 1, 255])),
+            ("share", Value::Double(0.5)),
+        ]);
+        let bytes = t.encode(&value).unwrap();
+        assert_eq!(t.decode(&bytes).unwrap(), value);
+        assert_eq!(t.decode_from(&bytes, &t).unwrap(), value);
+    }
+
+    #[test]
+    fn bytes_of_an_older_version_decode_with_the_default_of_a_new_field() {
+        let old = memo(1, vec![]);
+        let new = memo(
+            2,
+            vec![json!({"name": "note", "doc": "The note.", "texts": {},
+                "kind": {"axt.StringField": {"default": "none"}}})],
+        );
+        let bytes = old
+            .encode(&memo_value(vec![("text", Value::String("vet".into()))]))
+            .unwrap();
+        let value = new.decode_from(&bytes, &old).unwrap();
+        let Value::Record(fields) = value else {
+            panic!("{value:?}");
+        };
+        assert_eq!(
+            fields,
+            [
+                ("text".to_owned(), Value::String("vet".into())),
+                ("note".to_owned(), Value::String("none".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn bytes_that_are_no_datum_and_a_value_that_is_none_fail() {
+        let t = TypeDescription::from_json(&json()).unwrap();
+        for garbage in [&[][..], &[0xff; 3], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]] {
+            let e = t.decode(garbage).unwrap_err();
+            assert_eq!(e.code(), Some(ErrorCode::Undecodable), "{garbage:?}");
+            let e = t.decode_from(garbage, &t).unwrap_err();
+            assert_eq!(e.code(), Some(ErrorCode::Undecodable), "{garbage:?}");
+        }
+        let e = t.encode(&Value::Int(1)).unwrap_err();
+        assert_eq!(e.code(), Some(ErrorCode::ValueInvalid));
+        let other = memo(1, vec![]);
+        let e = t.decode_from(&[0], &other).unwrap_err();
+        assert_eq!(e.code(), Some(ErrorCode::DoesNotResolve));
     }
 
     #[test]

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.2.0]
 
+### Added
+
+- `TypeDescription::encode`, `decode` and `decode_from` store a single value of a type and read it back, also with a newer version of the type, in the Avro binary encoding ([axtrs-20](https://github.com/paxel/axt-rust/issues/24)).
+
 ### Changed
 
 - A received change says what happened to the record, `RecordChange::kind`: changed, deleted, undeleted or withdrawn; 0.1.1 reported a deletion only as `value: None` ([axtrs-19](https://github.com/paxel/axt-rust/issues/23)).
