@@ -63,8 +63,13 @@ impl<S: Store> AxtNode<S> {
     }
 
     /// The app's user accepts `key`, a key it did not know, as the key of a new sender
-    /// (`spec/keys.md`, section 3.2).
-    pub(crate) fn accept_sender(&mut self, key: Key) -> Result<(), Error> {
+    /// (`spec/keys.md`, section 3.2). `first` are the messages of the key that its live
+    /// connection held for the device of the set until then, its chain and then its
+    /// `MANIFEST`: they go to the device in the same transaction, and what it forwards
+    /// goes to the siblings after it (`spec/sync.md`, section 17.2).
+    pub(crate) fn accept_sender(&mut self, key: Key, first: &[Vec<u8>]) -> Result<(), Error> {
+        let context = self.device_context();
+        let mut stepped = None;
         self.store.transaction(|store| {
             let mut receiver = load_receiver(store)?;
             if receiver.state_of(&key) == KeyState::Unknown {
@@ -75,8 +80,19 @@ impl<S: Store> AxtNode<S> {
                 });
                 save_senders(store, &receiver)?;
             }
+            if !first.is_empty()
+                && let Some(known) = receiver.current_sender_of(&key)
+            {
+                let messages: Vec<(Vec<u8>, Option<String>)> =
+                    first.iter().map(|m| (m.clone(), None)).collect();
+                stepped = take_in_device(store, &context, known, &messages, false)?;
+            }
             Ok(())
-        })
+        })?;
+        if let Some(stepped) = stepped {
+            self.stepped(stepped);
+        }
+        Ok(())
     }
 
     /// Takes a `DEVICE_ADD` or a `DEVICE_REMOVE` of a live connection into the known
@@ -142,11 +158,18 @@ impl<S: Store> AxtNode<S> {
             else {
                 return live.receive(message);
             };
-            // A MANIFEST or a message of the chain of a known sender goes to the device
-            // of the set as well (`spec/sync.md`, section 17.2).
+            // A MANIFEST of a current key of a known sender, or a message of the chain
+            // of any key of one, goes to the device of the set as well (`spec/sync.md`,
+            // section 17.2).
             let received = self.store.transaction(|store| {
                 let received = live.receive(message)?;
-                if let Some(known) = load_receiver(store)?.sender_of_key(&envelope.sender) {
+                let receiver = load_receiver(store)?;
+                let known = if envelope.kind == Kind::Manifest {
+                    receiver.current_sender_of(&envelope.sender)
+                } else {
+                    receiver.sender_of_key(&envelope.sender)
+                };
+                if let Some(known) = known {
                     stepped =
                         take_in_device(store, &context, known, &[(message.to_vec(), None)], false)?;
                 }

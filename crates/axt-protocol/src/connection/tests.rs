@@ -1281,3 +1281,149 @@ fn a_stale_of_another_app_gives_a_new_state_stamp_that_reaches_the_sibling() {
     to_a.close();
     closed(&to_a);
 }
+
+/// What the device of the set in `node` keeps of the senders of other apps: their chain
+/// messages and the keys of their kept manifests.
+fn kept_of_others(node: &Node) -> (Vec<Vec<u8>>, Vec<[u8; 32]>) {
+    let data = node.lock().unwrap().store().data.clone();
+    let (mut chain, mut manifests) = (Vec::new(), Vec::new());
+    for (_, bytes) in data.iter().filter(|(k, _)| k.starts_with("set/sender/")) {
+        let sender: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        for message in sender["chain"].as_array().unwrap() {
+            chain.push(serde_json::from_value(message.clone()).unwrap());
+        }
+        for pair in sender["manifests"].as_array().unwrap() {
+            manifests.push(serde_json::from_value(pair[0].clone()).unwrap());
+        }
+    }
+    (chain, manifests)
+}
+
+/// Waits up to ten seconds until `done` holds for what `node` keeps of other apps.
+fn kept_until(node: &Node, done: impl Fn(&(Vec<Vec<u8>>, Vec<[u8; 32]>)) -> bool) {
+    for _ in 0..1000 {
+        if done(&kept_of_others(node)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("not kept in time: {:?}", kept_of_others(node));
+}
+
+#[test]
+fn a_manifest_of_a_removed_key_does_not_reach_the_sibling() {
+    use crate::device_sets::fixtures::{device_add, device_remove};
+    let (a, b) = set_of_two();
+    let (a_got, b_got) = (Got::default(), Got::default());
+    let (to_a, _from_b) = connect_set(&a, &b, &a_got, &b_got);
+    let (c, d) = (TestKey::named("node c"), TestKey::named("node d"));
+    let a_key = TestKey::named("node a").public;
+
+    // A knows the other app with its keys c and d.
+    {
+        let mut a = a.lock().unwrap();
+        a.accept_sender(c.public, &[]).unwrap();
+        a.live_chain(&device_add(&c, &d)).unwrap();
+    }
+    // A MANIFEST that c signed.
+    let c_manifest = other_app()
+        .lock()
+        .unwrap()
+        .live_app(a_key)
+        .unwrap()
+        .manifest_message()
+        .unwrap();
+
+    // d connects to A; its own MANIFEST reaches B.
+    let d_node = Arc::new(Mutex::new(open(
+        "node d",
+        manifest("Sender", &["org.example.Memo"]),
+        vec![memo()],
+    )));
+    let listener = AxtNode::listen_with(&a, "127.0.0.1:0", false, FAST).unwrap();
+    let address = listener.local_addr().unwrap();
+    let d_to_a = AxtNode::connect_with(
+        &d_node,
+        &code(a_key, address),
+        callbacks(&Got::default()),
+        FAST,
+    )
+    .unwrap();
+    let from_d = listener.accept(callbacks(&a_got)).unwrap();
+    wait_for(&d_to_a, |e| {
+        matches!(e, ConnectionEvent::Ready).then_some(())
+    });
+    kept_until(&b, |(_, manifests)| manifests.contains(&d.public));
+
+    // In d's connection, d removes c, then c's MANIFEST comes, then a memo of d: the
+    // memo reaches B after the MANIFEST of the removed key, which does not.
+    memos_accepted(&d_to_a, &from_d);
+    {
+        let mut inner = lock(&d_to_a.inner);
+        inner.outgoing.push_back(device_remove(&d, &c));
+        inner.outgoing.push_back(c_manifest);
+    }
+    let memo = memo();
+    d_to_a
+        .send(&[OutgoingRecord::new(ID, &memo, memo_value("milk", "two"))])
+        .unwrap();
+    assert_eq!(next_change(&b_got).id, ID);
+    assert_eq!(
+        a.lock().unwrap().key_state(&c.public).unwrap(),
+        crate::device_sets::KeyState::Removed
+    );
+    assert!(!kept_of_others(&b).1.contains(&c.public));
+
+    d_to_a.close();
+    closed(&d_to_a);
+    to_a.close();
+    closed(&to_a);
+}
+
+#[test]
+fn the_chain_of_a_first_contact_reaches_the_sibling_only_once_its_key_is_accepted() {
+    use crate::device_sets::fixtures::device_add;
+    let (a, b) = set_of_two();
+    let (a_got, b_got) = (Got::default(), Got::default());
+    let (to_a, _from_b) = connect_set(&a, &b, &a_got, &b_got);
+    let c = other_app();
+    let (c_key, e) = (TestKey::named("node c"), TestKey::named("node e"));
+    let a_key = TestKey::named("node a").public;
+    let add = device_add(&c_key, &e);
+
+    // C connects to A, a first contact, and sends a chain message before A's user decides.
+    let first_contact = |accept: bool| {
+        let listener = AxtNode::listen_with(&a, "127.0.0.1:0", false, FAST).unwrap();
+        let address = listener.local_addr().unwrap();
+        let c_to_a =
+            AxtNode::connect_with(&c, &code(a_key, address), callbacks(&Got::default()), FAST)
+                .unwrap();
+        let from_c = listener.accept(callbacks(&a_got)).unwrap();
+        wait_for(&from_c, |e| {
+            matches!(e, ConnectionEvent::KeyUnknown { .. }).then_some(())
+        });
+        lock(&c_to_a.inner).outgoing.push_back(add.clone());
+        // Nothing of C reaches B while the user decides.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(kept_of_others(&b), (Vec::new(), Vec::new()));
+        if accept {
+            from_c.accept_key().unwrap();
+            kept_until(&b, |(chain, manifests)| {
+                chain.contains(&add) && manifests.contains(&c_key.public)
+            });
+        }
+        c_to_a.close();
+        closed(&c_to_a);
+    };
+
+    // The user declines: the connection closes without an answer, and nothing reaches B.
+    first_contact(false);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(kept_of_others(&b), (Vec::new(), Vec::new()));
+
+    // The user accepts: C's chain and then its MANIFEST reach B.
+    first_contact(true);
+
+    to_a.close();
+    closed(&to_a);
+}

@@ -485,6 +485,12 @@ struct Inner {
     accepted: bool,
     /// The messages of the other app kept until its key is accepted.
     held: Vec<Vec<u8>>,
+    /// The `DEVICE_ADD` and `DEVICE_REMOVE` messages of the other app's key that came
+    /// before its key was accepted, for the device of the set.
+    first_chain: Vec<Vec<u8>>,
+    /// The `MANIFEST` of the other app's key that came before its key was accepted, for
+    /// the device of the set.
+    first_manifest: Option<Vec<u8>>,
     /// The live messages to send.
     outgoing: VecDeque<Vec<u8>>,
     /// Whether the app asked to close.
@@ -579,7 +585,9 @@ impl<S: Store> Connection<S> {
     }
 
     /// The user accepts the other app's key after [`ConnectionEvent::KeyUnknown`]: the
-    /// app remembers it as a new sender, and the messages kept until now are processed.
+    /// app remembers it as a new sender, its chain and its `MANIFEST` that came until now
+    /// go on to the other devices of the app's set, and the messages kept until now are
+    /// processed.
     ///
     /// # Errors
     ///
@@ -591,7 +599,9 @@ impl<S: Store> Connection<S> {
         let peer = inner
             .peer
             .ok_or_else(|| not_now("the connection is not open"))?;
-        node.accept_sender(peer)?;
+        let mut first = std::mem::take(&mut inner.first_chain);
+        first.extend(inner.first_manifest.take());
+        node.accept_sender(peer, &first)?;
         inner.accepted = true;
         Ok(())
     }
@@ -1205,7 +1215,7 @@ impl<S: Store> Runner<S> {
             KeyState::Removed | KeyState::Refused => return Ok(false),
             // The scan of the code is the user's confirmation of the key.
             KeyState::Unknown if self.expected == Some(peer) => {
-                node.accept_sender(peer)?;
+                node.accept_sender(peer, &[])?;
                 state = KeyState::Current;
             }
             KeyState::Unknown | KeyState::Current => {}
@@ -1279,7 +1289,9 @@ impl<S: Store> Runner<S> {
         if self.sibling.is_some() {
             return self.on_sibling_message(message);
         }
-        let kind = envelope::decode_message(message).ok().map(|e| e.kind);
+        let decoded = envelope::decode_message(message).ok();
+        let kind = decoded.as_ref().map(|e| e.kind);
+        let signer = decoded.map(|e| e.sender);
         let mut node = lock(&self.node);
         let mut inner = lock(&self.inner);
         let peer = inner.peer;
@@ -1287,6 +1299,8 @@ impl<S: Store> Runner<S> {
             live,
             accepted,
             held,
+            first_chain,
+            first_manifest,
             outgoing,
             ..
         } = &mut *inner;
@@ -1305,6 +1319,15 @@ impl<S: Store> Runner<S> {
             // Kept until the user accepts the key (spec/keys.md, section 3.2).
             held.push(message.to_vec());
             return None;
+        }
+        if !*accepted && signer.is_some() && signer == peer {
+            // For the device of the set once the user accepts the key (spec/sync.md,
+            // section 17.2).
+            match kind {
+                Some(Kind::DeviceAdd | Kind::DeviceRemove) => first_chain.push(message.to_vec()),
+                Some(Kind::Manifest) => *first_manifest = Some(message.to_vec()),
+                _ => {}
+            }
         }
         if *accepted
             && matches!(kind, Some(Kind::DeviceAdd | Kind::DeviceRemove))
