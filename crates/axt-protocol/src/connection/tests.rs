@@ -15,13 +15,22 @@ use crate::node::{OutgoingRecord, RecordChangeKind};
 
 const ID: &str = "3f2c8a5e-9b1d-4c7e-8a6f-2d4b5c6e7f80";
 
-/// Times short enough for a test.
+/// Times short enough for a test. The idle wait is as long as the tests' own waits: on a
+/// busy machine the PING frames of a live connection can come later than a short one, and
+/// the connection would close while a test still waits for what it carries.
 const FAST: Timing = Timing {
     open: Duration::from_secs(5),
     manifest: Duration::from_secs(5),
     ping: Duration::from_millis(100),
-    idle: Duration::from_millis(400),
+    idle: Duration::from_secs(10),
     tick: Duration::from_millis(10),
+};
+
+/// Times with a short idle wait, for the test of the PING frames that keep a connection
+/// open.
+const SHORT_IDLE: Timing = Timing {
+    idle: Duration::from_millis(400),
+    ..FAST
 };
 
 type Node = Arc<Mutex<AxtNode<MemoryStore>>>;
@@ -362,15 +371,16 @@ fn an_offer_before_the_key_is_accepted_waits_for_it() {
 #[test]
 fn a_connection_stays_open_by_its_pings_and_closes_when_the_other_end_goes() {
     let (a, b) = nodes();
-    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", false, FAST).unwrap();
+    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", false, SHORT_IDLE).unwrap();
     let address = listener.local_addr().unwrap();
     let b_key = TestKey::named("node b").public;
     let got = Got::default();
-    let to_b = AxtNode::connect_with(&a, &code(b_key, address), callbacks(&got), FAST).unwrap();
+    let to_b =
+        AxtNode::connect_with(&a, &code(b_key, address), callbacks(&got), SHORT_IDLE).unwrap();
     let from_a = listener.accept(callbacks(&got)).unwrap();
     wait_for(&to_b, |e| matches!(e, ConnectionEvent::Ready).then_some(()));
     // Three times the idle wait, kept open by PING frames alone.
-    std::thread::sleep(FAST.idle * 3);
+    std::thread::sleep(SHORT_IDLE.idle * 3);
     assert!(!to_b.is_closed());
     assert!(!from_a.is_closed());
     from_a.close();
