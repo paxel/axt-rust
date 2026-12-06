@@ -11,11 +11,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `TypeDescription::encode`, `decode` and `decode_from` store a single value of a type and read it back, also with a newer version of the type, in the Avro binary encoding ([axtrs-20](https://github.com/paxel/axt-rust/issues/24)).
 - `QrPayload` makes the text of the QR code an app shows (`to_text`) and reads a scanned one by every rule of AXT (`parse`): the signing key, the local addresses and port, the relay and its mailbox, and whether it is a join code; the new error codes `QR_INVALID` and `QR_VERSION_UNSUPPORTED` reject a text that breaks them ([axtrs-21](https://github.com/paxel/axt-rust/issues/25)).
 - `AxtNode::create`, `change`, `delete` and `undelete` report each step of the app's user: the library keeps the record's stamped state, stamps only the fields a change sets to another value, and sends the record in a file under its state stamp ([axtrs-24](https://github.com/paxel/axt-rust/issues/28)).
+- `AxtNode::listen` and `AxtNode::connect` run live connections with other apps on the local network, over TLS 1.3 with a new certificate for each listen: one `Connection` per peer, with its own thread for the network and the `PING` frames; the app takes its events (opened, a key to accept, an offer waiting, answers, acknowledgements, closed) from `next_event`, offers and sends its records, and gets the records it accepts through `on_record` in its store's transaction, acknowledged after the commit ([axtrs-23](https://github.com/paxel/axt-rust/issues/27)).
 
 ### Changed
 
 - A received change says what happened to the record, `RecordChange::kind`: changed, deleted, undeleted or withdrawn; 0.1.1 reported a deletion only as `value: None` ([axtrs-19](https://github.com/paxel/axt-rust/issues/23)).
 - A file of the app's own key is no first contact, and `AxtNode::apply` no longer keeps its records as records of a sender; each is `IGNORED` ([axtrs-25](https://github.com/paxel/axt-rust/issues/29)).
+- A file of another device of the app's own set, known by a chain of the set, is no first contact either, and its records are `IGNORED` as well ([axtrs-23](https://github.com/paxel/axt-rust/issues/27)).
 
 ### Security
 
