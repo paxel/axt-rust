@@ -21,8 +21,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - A received change says what happened to the record, `RecordChange::kind`: changed, deleted, undeleted or withdrawn; 0.1.1 reported a deletion only as `value: None` ([axtrs-19](https://github.com/paxel/axt-rust/issues/23)).
-- A file of the app's own key is no first contact, and `AxtNode::apply` no longer keeps its records as records of a sender; each is `IGNORED` ([axtrs-25](https://github.com/paxel/axt-rust/issues/29)).
-- A file of another device of the app's own set, known by a chain of the set, is no first contact either, and its records are `IGNORED` as well ([axtrs-23](https://github.com/paxel/axt-rust/issues/27)).
+- A file of the app's own key is no first contact, and `AxtNode::apply` no longer keeps its records as records of a sender ([axtrs-25](https://github.com/paxel/axt-rust/issues/29)).
+- A file of another device of the app's own set, known by a chain of the set, is no first contact either ([axtrs-23](https://github.com/paxel/axt-rust/issues/27)).
 
 ### Security
 
