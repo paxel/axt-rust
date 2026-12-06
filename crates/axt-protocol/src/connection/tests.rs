@@ -792,22 +792,22 @@ fn a_removed_device_signs_nothing_and_opens_no_connection() {
     assert!(!a.lock().unwrap().is_removed().unwrap());
 
     // B signs nothing more.
-    let not_accepted = |result: Result<(), Error>| {
+    let rejected = |result: Result<(), Error>| {
         assert_eq!(
             result.unwrap_err().code(),
-            Some(crate::ErrorCode::NotAccepted)
+            Some(crate::ErrorCode::DeviceRejected)
         );
     };
-    not_accepted(
+    rejected(
         b.lock()
             .unwrap()
             .create(ID, &memo(), &memo_value("milk", "two")),
     );
-    not_accepted(b.lock().unwrap().write_file(&[], None, true).map(|_| ()));
+    rejected(b.lock().unwrap().write_file(&[], None, true).map(|_| ()));
     // B neither opens nor accepts a connection.
     let refused = |e: io::Error| {
         let inner = e.into_inner().unwrap().downcast::<Error>().unwrap();
-        assert_eq!(inner.code(), Some(crate::ErrorCode::NotAccepted));
+        assert_eq!(inner.code(), Some(crate::ErrorCode::DeviceRejected));
     };
     refused(AxtNode::listen_with(&b, "127.0.0.1:0", false, FAST).unwrap_err());
     let a_listener = AxtNode::listen_with(&a, "127.0.0.1:0", true, FAST).unwrap();
@@ -868,7 +868,7 @@ fn a_removal_that_arrives_elsewhere_ends_the_live_connections() {
     closed(&from_b);
     assert_eq!(
         to_a.offer(&[(&memo(), 0)]).unwrap_err().code(),
-        Some(crate::ErrorCode::NotAccepted)
+        Some(crate::ErrorCode::DeviceRejected)
     );
 }
 

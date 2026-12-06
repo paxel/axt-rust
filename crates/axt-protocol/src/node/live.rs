@@ -25,7 +25,7 @@ impl<S: Store> AxtNode<S> {
     ///
     /// # Errors
     ///
-    /// `NOT_ACCEPTED` once the app's key is removed from its set, which signs no `HELLO`;
+    /// `DEVICE_REJECTED` once the app's key is removed from its set, which signs no `HELLO`;
     /// [`Error::Store`] when the store fails.
     pub(crate) fn hello(
         &self,

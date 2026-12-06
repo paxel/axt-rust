@@ -253,7 +253,7 @@ impl<S: Store + Send + 'static> Listener<S> {
     /// # Errors
     ///
     /// When no TCP connection can be taken; an error of the kind `Other` holding
-    /// `NOT_ACCEPTED` once the app's key is removed from its set (see
+    /// `DEVICE_REJECTED` once the app's key is removed from its set (see
     /// [`AxtNode::is_removed`]), whose client is closed.
     pub fn accept(&self, callbacks: Callbacks<S>) -> io::Result<Connection<S>> {
         let (tcp, _) = self.tcp.accept()?;
@@ -291,8 +291,8 @@ impl<S: Store + Send + 'static> AxtNode<S> {
     /// `InvalidInput` for an address that is no single address of the device, such as
     /// `0.0.0.0`, which the code cannot show; an error of the kind `Other` holding
     /// `NOT_ACCEPTED` while a `DEVICE_JOIN` of the app's key is not completed (see
-    /// [`AxtNode::connect`]) and once the app's key is removed from its set (see
-    /// [`AxtNode::is_removed`]).
+    /// [`AxtNode::connect`]), and `DEVICE_REJECTED` once the app's key is removed from its
+    /// set (see [`AxtNode::is_removed`]).
     pub fn listen(
         node: &Arc<Mutex<Self>>,
         address: impl ToSocketAddrs,
@@ -378,8 +378,9 @@ impl<S: Store + Send + 'static> AxtNode<S> {
     ///
     /// `InvalidInput` for a code without `local`; an error of the kind `Other` holding
     /// `NOT_ACCEPTED` for a join code while the app is not joining, and while a
-    /// `DEVICE_JOIN` of the app's key to another member than the code's is not completed,
-    /// and once the app's key is removed from its set (see [`AxtNode::is_removed`]);
+    /// `DEVICE_JOIN` of the app's key to another member than the code's is not completed;
+    /// `DEVICE_REJECTED` once the app's key is removed from its set (see
+    /// [`AxtNode::is_removed`]);
     /// when the TLS configuration cannot be made.
     pub fn connect(
         node: &Arc<Mutex<Self>>,
@@ -601,8 +602,8 @@ impl<S: Store> Connection<S> {
     ///
     /// # Errors
     ///
-    /// `NOT_ACCEPTED` before the connection is open and once the app's key is removed
-    /// from its set; otherwise only when the answer cannot be written, or
+    /// `NOT_ACCEPTED` before the connection is open, `DEVICE_REJECTED` once the app's key
+    /// is removed from its set; otherwise only when the answer cannot be written, or
     /// [`Error::Store`] when the store fails to keep the descriptions of the accepted
     /// types, which [`Connection::send`] and [`AxtNode::write_file`] send along with the
     /// extensions of those types.

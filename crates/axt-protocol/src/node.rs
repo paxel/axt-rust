@@ -604,8 +604,8 @@ impl<S: Store> AxtNode<S> {
     /// kind or value than its state holds, `MANIFEST_INVALID` for a manifest content that
     /// is no `axt.Manifest`, `VERSION_INVALID` when no state stamp is left,
     /// `NOT_ACCEPTED` while a `DEVICE_JOIN` of the app's key is not completed (see
-    /// [`AxtNode::connect`]) and once the app's key is removed from its set (see
-    /// [`AxtNode::is_removed`]), and [`Error::Store`] when the store fails, holds no
+    /// [`AxtNode::connect`]), `DEVICE_REJECTED` once the app's key is removed from its set
+    /// (see [`AxtNode::is_removed`]), and [`Error::Store`] when the store fails, holds no
     /// AXT state the library can read, or the system gives no random bytes; the
     /// transaction is then rolled back.
     pub fn write_file(
@@ -669,7 +669,7 @@ impl<S: Store> AxtNode<S> {
     /// `RECORD_ID_INVALID` for an id that is no UUID or of a record the library holds
     /// already, `VALUE_INVALID` for a value that is no datum of its type,
     /// `VERSION_INVALID` when no stamps are left for a change (section 2.3),
-    /// `NOT_ACCEPTED` once the app's key is removed from its set (see
+    /// `DEVICE_REJECTED` once the app's key is removed from its set (see
     /// [`AxtNode::is_removed`]), and [`Error::Store`] when the store fails, holds no AXT
     /// state the library can read, or the system gives no random bytes; the transaction
     /// is then rolled back.

@@ -155,7 +155,7 @@ fn record_change(
 /// The error of a call that would sign once the app's key is removed from its set.
 fn removed() -> Error {
     Error::axt(
-        ErrorCode::NotAccepted,
+        ErrorCode::DeviceRejected,
         "this device was removed from its set: it signs nothing more",
     )
 }
@@ -178,7 +178,7 @@ fn change_of_record(m: &[u8]) -> Option<String> {
 impl<S: Store> AxtNode<S> {
     /// Whether another device of the app's set removed the app's key
     /// (`spec/keys.md`, section 5.3). A removed node signs nothing more: every call that
-    /// would sign fails with `NOT_ACCEPTED`, [`AxtNode::listen`] and [`AxtNode::connect`]
+    /// would sign fails with `DEVICE_REJECTED`, [`AxtNode::listen`] and [`AxtNode::connect`]
     /// open no connection, and its live connections end with
     /// [`crate::ConnectionEvent::Removed`]. The library's state and the app's data stay.
     /// To come back, the app opens the node with a new signing seed and joins the set
@@ -194,12 +194,12 @@ impl<S: Store> AxtNode<S> {
                 .contains(&self.public_key))
     }
 
-    /// `NOT_ACCEPTED` once the app's key is removed from its set: it signs no further
+    /// `DEVICE_REJECTED` once the app's key is removed from its set: it signs no further
     /// message (`spec/keys.md`, section 5.3).
     ///
     /// # Errors
     ///
-    /// `NOT_ACCEPTED` as above; [`Error::Store`] when the store fails.
+    /// `DEVICE_REJECTED` as above; [`Error::Store`] when the store fails.
     pub(crate) fn not_removed(&self) -> Result<(), Error> {
         if self.is_removed()? {
             return Err(removed());
