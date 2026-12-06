@@ -50,7 +50,7 @@ use crate::zone_rules::{self, Anchor, DateTime, Duration, TzdbZoneRules, WallClo
 /// is listed only once all of its vectors pass.
 pub const IMPLEMENTED_CATEGORIES: &[&str] = &[
     "encoding", "bricks", "types", "time", "keys", "manifest", "records", "file", "protocol",
-    "shares", "qr", "local",
+    "shares", "qr", "local", "sync",
 ];
 
 /// The version of the vector file format the adapter reads.
@@ -2460,7 +2460,7 @@ mod tests {
             answer["output"]["categories"],
             json!([
                 "encoding", "bricks", "types", "time", "keys", "manifest", "records", "file",
-                "protocol", "shares", "qr", "local"
+                "protocol", "shares", "qr", "local", "sync"
             ])
         );
     }
