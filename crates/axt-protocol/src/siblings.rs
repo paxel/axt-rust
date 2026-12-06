@@ -4,10 +4,14 @@
 //! other apps its set knows and forwards to its siblings (sections 17 to 24); and the
 //! proposals of other apps it keeps for its set (`spec/shares.md`, section 17.1).
 //!
-//! The device keeps its state in memory and is driven step by step: a message that
-//! reaches it, a change of its user, the end of a connection, days that pass. Each step
-//! gives back the messages it sends. Internal to the library; only the conformance
-//! adapter plays it so far (`siblings`), until the live connection drives it.
+//! The device is driven step by step: a message that reaches it, a change of its user,
+//! a connection that opens, days that pass. Each step gives back the messages it sends.
+//! Between two steps the app's store keeps it (`stored`): the node reads it at the
+//! beginning of each step and writes back what changed in the step's transaction, and
+//! the conformance adapter (`siblings`) does the same after each step of a session. The
+//! node takes the changes of its user and the messages of the live connections to the
+//! other devices of its set; the records of other apps, their forwards and the owner's
+//! layers are taken in the adapter only so far.
 
 mod others;
 mod parts;
@@ -1521,6 +1525,15 @@ impl Device {
         }
         out.extend(self.send_due()?);
         Ok(out)
+    }
+
+    /// A live connection to a sibling has opened: what [`Device::reconnect`] sends, and
+    /// the kept manifests of the other devices of the set that the sibling lacks
+    /// (section 13.2).
+    pub(crate) fn connected(&mut self, sibling: &Key) -> Result<Sent, Error> {
+        let sent = self.reconnect(sibling)?;
+        self.pass_on();
+        Ok(sent)
     }
 
     /// The device restored its data from a backup (sections 12.1 and 23.1).

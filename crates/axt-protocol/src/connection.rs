@@ -605,7 +605,7 @@ struct Runner<S: Store> {
     errors_seen: usize,
     /// For a device of the app's own set, where the node puts the messages for it
     /// (`spec/sync.md`, section 7.2).
-    sibling: Option<Receiver<Vec<u8>>>,
+    sibling: Option<(u64, Receiver<Vec<u8>>)>,
     /// Whether that device's `MANIFEST` came.
     sibling_manifest: bool,
 }
@@ -794,7 +794,7 @@ impl<S: Store> Runner<S> {
                 let mut inner = lock(&self.inner);
                 (std::mem::take(&mut inner.outgoing), inner.close)
             };
-            if let Some(sibling) = &self.sibling {
+            if let Some((_, sibling)) = &self.sibling {
                 outgoing.extend(sibling.try_iter());
             }
             let mut failed = false;
@@ -855,8 +855,8 @@ impl<S: Store> Runner<S> {
             }
             End::Gone => link.close(),
         }
-        if self.sibling.is_some() {
-            lock(&self.node).close_sibling(&peer);
+        if let Some((number, _)) = &self.sibling {
+            lock(&self.node).close_sibling(&peer, *number);
         }
     }
 
@@ -875,8 +875,8 @@ impl<S: Store> Runner<S> {
             // A device of the own set is no first contact (spec/sync.md, section 7.1):
             // the exchange of the set runs instead of the app protocol.
             let (outbox, messages) = channel();
-            node.open_sibling(peer, outbox)?;
-            self.sibling = Some(messages);
+            let number = node.open_sibling(peer, outbox)?;
+            self.sibling = Some((number, messages));
             let mut inner = lock(&self.inner);
             inner.peer = Some(peer);
             inner.accepted = true;

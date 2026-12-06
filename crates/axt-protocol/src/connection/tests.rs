@@ -576,9 +576,17 @@ fn the_devices_of_a_set_keep_the_same_records_over_a_live_connection() {
     to_a.close();
     closed(&to_a);
 
-    // Both keep one state of the record, and the bookkeeping of the other device.
+    // Both keep one state of the record, the bookkeeping of the other device, and the
+    // chain of the set, to send it on.
     for node in [&a, &b] {
         let node = node.lock().unwrap();
+        assert_eq!(
+            crate::node::own_chain(node.store()).unwrap(),
+            [crate::device_sets::fixtures::device_add(
+                &TestKey::named("node a"),
+                &TestKey::named("node b")
+            )]
+        );
         let store = &node.store().data;
         assert!(store.contains_key(&format!("state/{ID}")));
         assert!(store.keys().any(|k| k.starts_with("set/kept/")));

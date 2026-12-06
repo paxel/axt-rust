@@ -27,7 +27,10 @@ use crate::value::{Value, hex};
 #[derive(Default)]
 pub(crate) struct SetLinks {
     channels: BTreeMap<Key, Channel>,
-    outboxes: BTreeMap<Key, Sender<Vec<u8>>>,
+    /// Where the messages for each device go, with the number of its connection.
+    outboxes: BTreeMap<Key, (u64, Sender<Vec<u8>>)>,
+    /// The number of the last connection.
+    last: u64,
 }
 
 impl SetLinks {
@@ -38,7 +41,7 @@ impl SetLinks {
             .filter_map(|m| Some((addressee(&m)?, m)))
             .chain(passed);
         for (to, m) in addressed {
-            if let Some(outbox) = self.outboxes.get(&to) {
+            if let Some((_, outbox)) = self.outboxes.get(&to) {
                 // A connection that has just ended takes nothing; what was due stays due.
                 let _ = outbox.send(m);
             }
@@ -209,24 +212,46 @@ impl<S: Store> AxtNode<S> {
 
     /// A live connection to the device `peer` of the app's own set has opened, whose
     /// messages go to `outbox`: its chain and `MANIFEST` go first (`spec/protocol.md`,
-    /// section 3.1), then what is due for it (`spec/sync.md`, sections 7.2 and 10.3).
-    pub(crate) fn open_sibling(&mut self, peer: Key, outbox: Sender<Vec<u8>>) -> Result<(), Error> {
+    /// section 3.1), then the kept manifests of the other devices of the set and what is
+    /// due for it (`spec/sync.md`, sections 7.2, 10.3 and 13.2). Gives the number of the
+    /// connection, for [`AxtNode::close_sibling`]; a later connection to `peer` takes the
+    /// place of an earlier one.
+    pub(crate) fn open_sibling(
+        &mut self,
+        peer: Key,
+        outbox: Sender<Vec<u8>>,
+    ) -> Result<u64, Error> {
         let mut first = own_chain(&self.store)?;
         first.push(self.manifest_message()?);
         for m in first {
             // The connection's thread holds the receiver.
             let _ = outbox.send(m);
         }
-        self.set.outboxes.insert(peer, outbox);
+        let number = self.set.last.saturating_add(1);
+        self.set.last = number;
+        self.set.outboxes.insert(peer, (number, outbox));
         self.set.channels.insert(peer, Channel::opened());
-        self.device_step(|_, device, _| Ok(((), device.reconnect(&peer)?)))
+        let opened = self.device_step(|_, device, _| Ok(((), device.connected(&peer)?)));
+        if let Err(e) = opened {
+            self.close_sibling(&peer, number);
+            return Err(e);
+        }
+        Ok(number)
     }
 
-    /// The live connection to the device `peer` of the app's own set has ended: what is
-    /// due for it waits for the next one (`spec/sync.md`, section 10.3).
-    pub(crate) fn close_sibling(&mut self, peer: &Key) {
-        self.set.outboxes.remove(peer);
-        self.set.channels.remove(peer);
+    /// The live connection `number` to the device `peer` of the app's own set has
+    /// ended: what is due for it waits for the next one (`spec/sync.md`, section 10.3).
+    /// Nothing changes when a later connection to `peer` has taken its place.
+    pub(crate) fn close_sibling(&mut self, peer: &Key, number: u64) {
+        if self
+            .set
+            .outboxes
+            .get(peer)
+            .is_some_and(|(n, _)| *n == number)
+        {
+            self.set.outboxes.remove(peer);
+            self.set.channels.remove(peer);
+        }
     }
 
     /// The app's own `MANIFEST` as a live message.
@@ -255,6 +280,7 @@ impl<S: Store> AxtNode<S> {
         callbacks: &mut Callbacks<S>,
     ) -> Result<(), Error> {
         let own_name = hex(&self.public_key);
+        let mut rejected = false;
         let result = self.device_step(|store, device, readers| {
             let id = change_of_record(m);
             let before = id.as_deref().and_then(|id| device.record(id).cloned());
@@ -267,8 +293,11 @@ impl<S: Store> AxtNode<S> {
                 let change = record_change(&own_name, id, before.as_ref(), after, || {
                     record_value(after, device, reader)
                 });
-                if let Some(change) = change {
-                    (callbacks.on_record)(store, change)?;
+                if let Some(change) = change
+                    && let Err(e) = (callbacks.on_record)(store, change)
+                {
+                    rejected = matches!(e, Error::Axt { .. });
+                    return Err(e);
                 }
             }
             sent.extend(device.flush_acks()?);
@@ -279,7 +308,7 @@ impl<S: Store> AxtNode<S> {
                 code,
                 message,
                 field,
-            }) => self.device_step(|_, device, _| {
+            }) if rejected => self.device_step(|_, device, _| {
                 Ok(((), vec![device.report_rejection(code, &message, field, m)?]))
             }),
             result => result,
