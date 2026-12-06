@@ -1739,8 +1739,9 @@ impl Device {
             .collect()
     }
 
-    /// The node did not report `KEPT` for the record message `m` of another app, as for
-    /// one from a file: no further `ACK` is owed for it (section 22.3; axtrs-34).
+    /// The device answered `KEPT` for the record message `m` of another app, but the node
+    /// did not report it, as for one from a file: no further `ACK` is owed for it
+    /// (section 22.3; axtrs-34).
     pub(crate) fn not_kept(&mut self, m: &[u8]) {
         let Ok(envelope) = envelope::decode_message(m) else {
             return;

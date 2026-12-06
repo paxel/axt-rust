@@ -1439,6 +1439,17 @@ fn the_further_ack_after_kept(on_b: bool, later_message: bool) {
             .send(&[OutgoingRecord::new(ID, &memo, sent.clone())])
             .unwrap();
         assert!(acknowledged(&c_to_a).1 > version);
+    } else {
+        // A repeat of the deletion is no later message. C keeps its KEPT over the
+        // DUPLICATE without an event, so the ACK of a new record shows it was taken.
+        c_to_a.send(&[OutgoingRecord::deleted(ID)]).unwrap();
+        let other = new_id();
+        c.lock().unwrap().create(&other, &memo, &sent).unwrap();
+        c_to_a
+            .send(&[OutgoingRecord::new(other.clone(), &memo, sent.clone())])
+            .unwrap();
+        assert_eq!(acknowledged(&c_to_a).0, other);
+        assert_eq!(shown(), Some(sent.clone()));
     }
 
     // The owner gives up the keep; A keeps the further ACK for C's next connection.

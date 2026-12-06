@@ -24,7 +24,7 @@ use crate::records::{
     element_merge_of, record_key,
 };
 use crate::schema::Schema;
-use crate::siblings::{Device, Fault, LayerAction, ShownRecord};
+use crate::siblings::{Device, Fault, LayerAction, ShownRecord, Taken};
 use crate::type_description::TypeDescription;
 use crate::value::{Value, hex};
 
@@ -66,13 +66,24 @@ pub(crate) fn take_in_device<S: Store>(
                 device.meet(&envelope.sender);
             }
             match device.take(m, text.as_deref(), file) {
-                Ok((_, more)) => sent.extend(more),
+                Ok((taken, more)) => {
+                    // A KEPT the node did not report owes no further ACK.
+                    if !kept
+                        && matches!(
+                            taken,
+                            Taken::Record {
+                                outcome: "KEPT",
+                                ..
+                            }
+                        )
+                    {
+                        device.not_kept(m);
+                    }
+                    sent.extend(more);
+                }
                 // The node's own path decided on the message.
                 Err(Fault::Reject(_)) => {}
                 Err(Fault::Fail(e)) => return Err(e),
-            }
-            if !kept {
-                device.not_kept(m);
             }
         }
         device.drop_app_acks();
