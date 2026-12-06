@@ -680,18 +680,21 @@ impl<S: Store> Connection<S> {
             .as_mut()
             .filter(|live| live.has_peer_manifest())
             .ok_or_else(|| not_now("the other app's manifest is not in"))?;
+        // The descriptions of the extension types go first, each with a count of 0 in an
+        // offer of its own, so that no offer outgrows a message (`spec/fields.md`,
+        // section 12.2). What can fail comes before the records are made.
+        let extensions = live
+            .extensions_to_offer(node.extension_descriptions(records, false)?)
+            .into_iter()
+            .map(|description| Ok((new_record_id().map_err(Error::store)?, description)))
+            .collect::<Result<Vec<_>, Error>>()?;
         let accepted = |type_name: Option<&str>| match type_name {
             Some(name) => live.accepted(name),
             None => live.accepted_any(),
         };
         let messages = node.live_records(records, &peer, &accepted)?;
-        // The descriptions of the extension types go first, each with a count of 0 in an
-        // offer of its own, so that no offer outgrows a message (`spec/fields.md`,
-        // section 12.2).
-        let extensions = live.extensions_to_offer(node.extension_descriptions(records, false)?);
         let mut offers = Vec::with_capacity(extensions.len());
-        for description in extensions {
-            let offer_id = new_record_id().map_err(Error::store)?;
+        for (offer_id, description) in extensions {
             offers.push(live.offer(&offer_id, &[(description.datum().clone(), 0)])?);
         }
         inner.outgoing.extend(offers);

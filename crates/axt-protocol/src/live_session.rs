@@ -1390,6 +1390,30 @@ mod tests {
     }
 
     #[test]
+    fn it_offers_the_extension_types_that_fit_and_that_it_has_not_offered() {
+        use crate::node::tests::extension_type;
+        let (a, b, _) = keys();
+        let mut app = app_of(&a, &b, &[], &[]);
+        // The other app's manifest takes Memo, not Dog.
+        let (memo, dog) = (
+            extension_type("org.example.Memo"),
+            extension_type("org.example.Dog"),
+        );
+        let names = |found: Vec<TypeDescription>| -> Vec<String> {
+            found.iter().map(|d| d.name().to_owned()).collect()
+        };
+        assert!(names(app.extensions_to_offer(vec![memo.clone()])).is_empty());
+        let manifest = signed(&b, Kind::Manifest, manifest_body("b"), None);
+        app.receive(&manifest).unwrap();
+        assert_eq!(
+            names(app.extensions_to_offer(vec![memo.clone(), dog])),
+            ["org.example.Memo"]
+        );
+        app.offer(OFFER_ID, &[(memo.datum().clone(), 0)]).unwrap();
+        assert!(app.extensions_to_offer(vec![memo]).is_empty());
+    }
+
+    #[test]
     fn a_receiver_manifest_offer_records_acks() {
         let (a, b, c) = keys();
         let mut app = app_of(&b, &a, &["org.example.Memo"], &[]);
