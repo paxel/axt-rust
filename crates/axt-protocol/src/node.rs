@@ -14,11 +14,13 @@ pub(crate) mod extensions;
 mod join;
 mod live;
 mod others;
+mod proposals;
 mod set;
 
 use others::take_in_device;
 use set::in_device;
 
+pub use proposals::{AnswerOf, MayPropose, OnProposal, Proposal, ProposalHandlers, ProposedField};
 pub(crate) use set::SetLinks;
 
 use crate::container::write_container;
@@ -315,6 +317,9 @@ pub struct AxtNode<S: Store> {
     /// Whether the app's key is a removed key of its set as far as the node has seen:
     /// its live connections end on it (`spec/keys.md`, section 5.3).
     removed: bool,
+    /// The devices of other apps to which `PROPOSAL_REPLY` messages may wait in the
+    /// store since the last look (axtrs-35).
+    replies_waiting: std::collections::BTreeSet<Key>,
 }
 
 impl<S: Store> AxtNode<S> {
@@ -349,6 +354,7 @@ impl<S: Store> AxtNode<S> {
             clock: config.clock,
             set: SetLinks::default(),
             removed,
+            replies_waiting: std::collections::BTreeSet::new(),
         }
     }
 
@@ -611,7 +617,7 @@ impl<S: Store> AxtNode<S> {
                         messages.push((encode_message(&message.envelope)?, text));
                     }
                 }
-                stepped = take_in_device(store, &context, &messages, true)?;
+                stepped = take_in_device(store, &context, &messages, (true, false))?;
             }
             Ok(FileResult {
                 accepted: true,

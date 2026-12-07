@@ -6,22 +6,25 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use serde_json::{Value as Json, json};
+
 use super::set::{DeviceContext, Stepped, in_device};
 use super::{
-    AxtNode, RecordChange, RecordChangeKind, Store, index, load_held, load_own_set, load_receiver,
-    save_held, save_senders,
+    AxtNode, RecordChange, RecordChangeKind, Store, index, list_json, load_held, load_own_set,
+    load_receiver, save_held, save_senders, write_json,
 };
 use crate::connection::Callbacks;
 use crate::device_sets::{Key, KeyState, KnownSender};
 use crate::envelope::{self, Kind};
 use crate::error::{Error, ErrorCode};
+use crate::live_session::AckEntry;
 use crate::record_decoder::decode_record;
 use crate::records::{
     HeldState, Outcome, RecordKind, RecordMessage, RecordPolicy, apply_record_message,
     element_merge_of, record_key,
 };
 use crate::schema::Schema;
-use crate::siblings::{Device, Fault, ShownRecord};
+use crate::siblings::{Device, Fault, LayerAction, ShownRecord, Taken};
 use crate::type_description::TypeDescription;
 use crate::value::{Value, hex};
 
@@ -40,13 +43,15 @@ pub(crate) const TAKEN: [Kind; 6] = [
 /// connection or, with `file`, from a file, each with the writer schema of a `DATA`; the
 /// signer of each becomes a known sender of the device first if it is not one yet. The
 /// node's own path has decided the outcome toward the other app, so what the device
-/// would answer is dropped; it keeps the message and forwards it to its siblings. Nothing
-/// happens once the app's key is removed from its set.
+/// would answer is dropped; it keeps the message and forwards it to its siblings. Only
+/// when the node reported `KEPT` for a record message, `kept`, can a further `ACK` be
+/// owed for it later (`spec/sync.md`, section 22.3). Nothing happens once the app's key
+/// is removed from its set.
 pub(crate) fn take_in_device<S: Store>(
     store: &mut S,
     context: &DeviceContext,
     messages: &[(Vec<u8>, Option<String>)],
-    file: bool,
+    (file, kept): (bool, bool),
 ) -> Result<Option<Stepped>, Error> {
     if load_own_set(store, &context.public_key())?
         .removed
@@ -61,15 +66,92 @@ pub(crate) fn take_in_device<S: Store>(
                 device.meet(&envelope.sender);
             }
             match device.take(m, text.as_deref(), file) {
-                Ok((_, more)) => sent.extend(more),
+                Ok((taken, more)) => {
+                    // A KEPT the node did not report owes no further ACK.
+                    if !kept
+                        && matches!(
+                            taken,
+                            Taken::Record {
+                                outcome: "KEPT",
+                                ..
+                            }
+                        )
+                    {
+                        device.not_kept(m);
+                    }
+                    sent.extend(more);
+                }
                 // The node's own path decided on the message.
                 Err(Fault::Reject(_)) => {}
                 Err(Fault::Fail(e)) => return Err(e),
             }
         }
+        device.drop_app_acks();
         Ok(((), sent))
     })?;
     Ok(Some(stepped))
+}
+
+/// The store key of the further `ACK` owed to the sender `sender` for its record `key`.
+fn later_key(sender: &str, key: &str) -> String {
+    format!("later/{sender}/{key}")
+}
+
+/// Keeps the further `ACK`s that the device owes other apps (`spec/sync.md`, section
+/// 22.3) in the store, per sender at `later/<sender>/<record key>`, for the next live
+/// connection with that sender (axtrs-34).
+pub(crate) fn owe_later<S: Store>(store: &mut S, device: &mut Device) -> Result<(), Error> {
+    let owed = device.take_app_acks();
+    if owed.is_empty() {
+        return Ok(());
+    }
+    let receiver = load_receiver(store)?;
+    for (to, id, version, outcome) in owed {
+        let (Some(sender), Some(key)) = (receiver.sender_of_key(&to), record_key(&id)) else {
+            continue;
+        };
+        write_json(
+            store,
+            &later_key(&sender.name, &key),
+            &json!({"id": id, "version": version, "outcome": outcome}),
+        )?;
+    }
+    Ok(())
+}
+
+/// The further `ACK`s owed to the sender `sender`, taken out of the store: those of the
+/// records whose held version is still the version of the message the device reported
+/// `KEPT` for; the others are dropped (`spec/sync.md`, section 22.3; axtrs-34).
+pub(crate) fn take_later<S: Store>(store: &mut S, sender: &str) -> Result<Vec<AckEntry>, Error> {
+    let mut out = Vec::new();
+    for (stored, json) in list_json(store, &format!("later/{sender}/"))? {
+        store.delete(&stored).map_err(Error::store)?;
+        let (Some(id), Some(version), Some(outcome)) = (
+            json.get("id").and_then(Json::as_str),
+            json.get("version").and_then(Json::as_i64),
+            json.get("outcome").and_then(Json::as_str),
+        ) else {
+            continue;
+        };
+        let Some(key) = record_key(id) else {
+            continue;
+        };
+        if load_held(store, sender, &key)?.is_none_or(|held| held.version != version) {
+            continue;
+        }
+        out.push(AckEntry {
+            id: id.to_owned(),
+            version,
+            outcome: if outcome == "WITHDRAWN" {
+                Outcome::Withdrawn
+            } else {
+                Outcome::Applied
+            },
+            receiver_version: version,
+            kept_fields: Vec::new(),
+        });
+    }
+    Ok(out)
 }
 
 /// The name of the known sender of the node that has the key `key`, current or removed;
@@ -97,10 +179,11 @@ fn sender_name_of<S: Store>(store: &mut S, key: &Key) -> Result<Option<String>, 
 
 /// What a sibling forwarded and the device processed to `APPLIED`, `raw` with the text
 /// of the writer schema of a `DATA`, through the node's own path: a chain message goes
-/// into the known senders, and a record message into the records of its sender, and to
-/// `on_record` with the node's outcome when it changes what the app holds
-/// (`spec/sync.md`, section 19). Nothing goes to the inner sender. A record message the
-/// node cannot take, such as one of a type it cannot read, stays with the device alone.
+/// into the known senders, a record message into the records of its sender, and to
+/// `on_record` with the node's outcome when it changes what the app holds, and the signer
+/// of a `PROPOSAL` into the known senders (`spec/sync.md`, section 19). Nothing goes to
+/// the inner sender. A record message the node cannot take, such as one of a type it
+/// cannot read, stays with the device alone.
 pub(crate) fn take_forwarded<S: Store>(
     store: &mut S,
     readers: &std::collections::BTreeMap<String, TypeDescription>,
@@ -120,6 +203,9 @@ pub(crate) fn take_forwarded<S: Store>(
             }
             return Ok(());
         }
+        // A PROPOSAL makes its signer a known sender, whose proposals the node's own
+        // path shows (section 19.2; `spec/shares.md`, section 17.1; axtrs-31).
+        Kind::Proposal => return sender_name_of(store, &envelope.sender).map(|_| ()),
         Kind::Data => RecordKind::Data,
         Kind::Delete => RecordKind::Delete,
         Kind::Withdraw => RecordKind::Withdraw,
@@ -316,8 +402,9 @@ impl<S: Store> AxtNode<S> {
     /// fields whose value differs from the sender's become the owner's values of the
     /// record, which go to the other devices of the app's own set (`spec/sync.md`,
     /// section 21). A value that changes no field changes nothing. The fields are those of
-    /// the writer schema of the sender's last `DATA`; a list merged per element stays as
-    /// the sender sent it.
+    /// the writer schema of the sender's last `DATA`; a list merged per element goes as
+    /// its parts, the order and the elements that differ from the sender's (section 25.7),
+    /// so that the sender's later changes of other elements still show.
     ///
     /// # Errors
     ///
@@ -352,9 +439,109 @@ impl<S: Store> AxtNode<S> {
         self.device_step(|_, device, _| {
             let key = signer_of(&known, device)?;
             let (made, sent) = device
-                .layer_change(&key, id, &crate::siblings::LayerAction::Delete)
+                .layer_change(&key, id, &LayerAction::Delete)
                 .map_err(Fault::into_error)?;
             if !made {
+                return Err(Error::axt(
+                    ErrorCode::VersionInvalid,
+                    "no stamps are left for a change",
+                ));
+            }
+            Ok(((), sent))
+        })
+    }
+
+    /// The app's user goes back to what `sender` (by the name [`RecordChange::sender`]
+    /// gives it) sent for the fields `fields` of the received record `id`: the owner's
+    /// discard, which goes to the other devices of the app's own set (`spec/sync.md`,
+    /// section 21.2). A field the user did not change is passed over; with none, nothing
+    /// happens.
+    ///
+    /// # Errors
+    ///
+    /// As for [`AxtNode::undelete_received`].
+    pub fn discard_received(
+        &mut self,
+        sender: &str,
+        id: &str,
+        fields: &[&str],
+    ) -> Result<(), Error> {
+        self.owner_step(sender, id, true, |owner| {
+            let names: Vec<String> = fields
+                .iter()
+                .filter(|name| owner.contains(**name))
+                .map(|name| (*name).to_owned())
+                .collect();
+            (!names.is_empty()).then_some(LayerAction::Discard(names))
+        })
+    }
+
+    /// The app's user takes back their deletion of the received record `id` of `sender`
+    /// (by the name [`RecordChange::sender`] gives it), which goes to the other devices
+    /// of the app's own set (`spec/sync.md`, section 21.2).
+    ///
+    /// # Errors
+    ///
+    /// `RECORD_ID_INVALID` for an id that is no UUID or of a sender or a record the
+    /// library does not know, `VERSION_INVALID` when no stamps are left for a change,
+    /// `DEVICE_REJECTED` once the app's key is removed from its set (see
+    /// [`AxtNode::is_removed`]), and [`Error::Store`] when the store fails or holds no
+    /// AXT state the library can read; the transaction is then rolled back.
+    pub fn undelete_received(&mut self, sender: &str, id: &str) -> Result<(), Error> {
+        self.owner_step(sender, id, true, |_| Some(LayerAction::TakeBack))
+    }
+
+    /// The app's user keeps the received record `id` of `sender` (by the name
+    /// [`RecordChange::sender`] gives it) although its sender deleted or withdrew it,
+    /// which goes to the other devices of the app's own set (`spec/sync.md`, section
+    /// 21.2). Nothing happens for a record its sender did not delete or withdraw, or
+    /// that holds no change of the user.
+    ///
+    /// # Errors
+    ///
+    /// As for [`AxtNode::undelete_received`], without `VERSION_INVALID`.
+    pub fn keep_received(&mut self, sender: &str, id: &str) -> Result<(), Error> {
+        self.owner_step(sender, id, false, |_| Some(LayerAction::Keep))
+    }
+
+    /// The app's user gives up keeping the received record `id` of `sender` (by the
+    /// name [`RecordChange::sender`] gives it), so that its sender's deletion or
+    /// withdrawal is taken after all; this goes to the other devices of the app's own
+    /// set (`spec/sync.md`, section 21.2). Nothing happens without a keep.
+    ///
+    /// # Errors
+    ///
+    /// As for [`AxtNode::keep_received`].
+    pub fn give_up_received(&mut self, sender: &str, id: &str) -> Result<(), Error> {
+        self.owner_step(sender, id, false, |_| Some(LayerAction::GiveUp))
+    }
+
+    /// A change of the app's user to the received record `id` of `sender`: the action
+    /// that `action` gives for the fields that hold an owner's value, none for no
+    /// change. With `stamps`, a change the device cannot make is out of stamps.
+    fn owner_step(
+        &mut self,
+        sender: &str,
+        id: &str,
+        stamps: bool,
+        action: impl FnOnce(BTreeSet<String>) -> Option<LayerAction>,
+    ) -> Result<(), Error> {
+        let known = self.known_sender(sender)?;
+        self.device_step(|_, device, _| {
+            let key = signer_of(&known, device)?;
+            let Some(owner) = device.owner_fields(&key, id) else {
+                return Err(Error::axt(
+                    ErrorCode::RecordIdInvalid,
+                    format!("{id}: no record of {sender}"),
+                ));
+            };
+            let Some(action) = action(owner) else {
+                return Ok(((), Vec::new()));
+            };
+            let (made, sent) = device
+                .layer_change(&key, id, &action)
+                .map_err(Fault::into_error)?;
+            if !made && stamps {
                 return Err(Error::axt(
                     ErrorCode::VersionInvalid,
                     "no stamps are left for a change",

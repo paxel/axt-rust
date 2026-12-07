@@ -49,9 +49,7 @@ use crate::sync::{
 use crate::type_description::TypeDescription;
 use crate::value::{Value, hex};
 
-#[cfg(feature = "conformance")]
-pub(crate) use others::Taken;
-pub(crate) use others::{LayerAction, ShownRecord, forwarded};
+pub(crate) use others::{LayerAction, ShownRecord, Taken, forwarded};
 use senders::Sender;
 #[cfg(feature = "conformance")]
 pub(crate) use senders::{KeptInput, KnownInput, LayerInput};

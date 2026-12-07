@@ -304,10 +304,8 @@ pub(crate) enum LayerAction {
     Set(BTreeMap<String, Vec<u8>>),
     Discard(Vec<String>),
     Delete,
-    #[cfg(feature = "conformance")]
     TakeBack,
     Keep,
-    #[cfg(feature = "conformance")]
     GiveUp,
 }
 
@@ -1107,7 +1105,7 @@ impl Device {
             let took = self.manifest_of(signer, &envelope.body, m, None, !file)?;
             return Ok((Taken::Kept(took), self.send_due()?));
         }
-        // The node passes no `PROPOSAL` on in live use (axtrs-29).
+        // The node keeps a `PROPOSAL` it took in live use with `keep_taken` (axtrs-35).
         #[cfg(feature = "conformance")]
         if kind == Kind::Proposal {
             return self.take_proposal(m, serial);
@@ -1363,7 +1361,6 @@ impl Device {
                     return false;
                 }
             }
-            #[cfg(feature = "conformance")]
             LayerAction::GiveUp if full.keep.is_none_or(|k| k.given_up) => return false,
             _ => {}
         }
@@ -1433,7 +1430,6 @@ impl Device {
                     stands: true,
                 });
             }
-            #[cfg(feature = "conformance")]
             LayerAction::TakeBack => {
                 removal = Some(Removal {
                     stamp: first,
@@ -1453,7 +1449,6 @@ impl Device {
                     given_up: false,
                 });
             }
-            #[cfg(feature = "conformance")]
             LayerAction::GiveUp => {
                 keep = keep.map(|k| Keep {
                     stamp: first,
@@ -1729,11 +1724,53 @@ impl Device {
         self.app_acks.clear();
     }
 
+    /// What the device owes other apps, taken out: for each entry the key of the app it
+    /// goes to, the record's id, the version and the outcome. Outside the device's own
+    /// answers, which [`Device::drop_app_acks`] drops, these are the further `ACK`s of
+    /// section 22.3 (axtrs-34).
+    pub(crate) fn take_app_acks(&mut self) -> Vec<(Key, String, i64, String)> {
+        std::mem::take(&mut self.app_acks)
+            .into_iter()
+            .flat_map(|(to, entries)| {
+                entries
+                    .into_iter()
+                    .map(move |e| (to, e.id, e.version, e.outcome))
+            })
+            .collect()
+    }
+
+    /// The device answered `KEPT` for the record message `m` of another app, but the node
+    /// did not report it, as for one from a file: no further `ACK` is owed for it
+    /// (section 22.3; axtrs-34).
+    pub(crate) fn not_kept(&mut self, m: &[u8]) {
+        let Ok(envelope) = envelope::decode_message(m) else {
+            return;
+        };
+        let serial = self.sender_of(&envelope.sender);
+        let key = envelope.record.and_then(|r| uuid_key(&r.id));
+        if let (Some(serial), Some(key)) = (serial, key) {
+            self.later.remove(&(serial, key));
+        }
+    }
+
+    /// The fields of the received record `id` of the sender that has the key `signer`
+    /// that hold an owner's value (section 21.1); `None` for a record the device does not
+    /// hold.
+    pub(crate) fn owner_fields(&self, signer: &Key, id: &str) -> Option<BTreeSet<String>> {
+        let r = (self.sender_of(signer)?, uuid_key(id)?);
+        self.senders.get(&r.0)?.records.get(&r.1)?;
+        Some(
+            owner_values(self.layers.get(&r).map(|l| &l.full))
+                .into_keys()
+                .collect(),
+        )
+    }
+
     /// The owner gives the received record `id` of the sender that has the key `signer`
     /// the value `value`, of the writer schema of the sender's layer: the fields whose
-    /// values differ from the sender's become the owner's values (section 21.2). A list
-    /// merged per element is left as it is. Whether the device made a change, and what
-    /// it sends.
+    /// values differ from the sender's become the owner's values (section 21.2); of a list
+    /// merged per element, the order part and the element parts that differ from the
+    /// sender's (section 25.7). Whether the device made a change, and what it sends.
     pub(crate) fn owner_set(
         &mut self,
         signer: &Key,
@@ -1766,9 +1803,6 @@ impl Device {
         let lists = element_lists_of(&writer);
         let mut changed = BTreeMap::new();
         for name in writer.field_names() {
-            if lists.contains_key(&name) {
-                continue;
-            }
             let (Some(field), Some(schema)) = (value.field(&name), writer.field_schema(&name))
             else {
                 continue;
@@ -1777,7 +1811,10 @@ impl Device {
                 .encode_datum(field)
                 .map_err(|e| reject(ErrorCode::ValueInvalid, &format!("{name}: {e}")))?;
             let theirs = rec.values.iter().find(|(n, _)| *n == name).map(|(_, v)| v);
-            if theirs != Some(&bytes) {
+            if let Some(key) = lists.get(&name) {
+                let theirs = theirs.map(Vec::as_slice);
+                changed.extend(parts::list_change(&writer, &name, *key, theirs, &bytes)?);
+            } else if theirs != Some(&bytes) {
                 changed.insert(name, bytes);
             }
         }

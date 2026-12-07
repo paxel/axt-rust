@@ -197,7 +197,7 @@ fn two_apps_open_a_live_connection_through_the_public_api() {
     };
     let (client, server) = (node(1, "Client"), node(3, "Server"));
     let server_key = server.lock().unwrap().public_key();
-    let listener = AxtNode::listen(&server, "127.0.0.1:0", false).unwrap();
+    let listener = AxtNode::listen(&server, "127.0.0.1:0", false, None).unwrap();
     let address = listener.local_addr().unwrap();
     assert!(listener.join_code().is_none());
     // The code the server shows, as the client scans it.
@@ -211,7 +211,7 @@ fn two_apps_open_a_live_connection_through_the_public_api() {
         relay: None,
         join: false,
     };
-    let to_server = AxtNode::connect(&client, &code, callbacks()).unwrap();
+    let to_server = AxtNode::connect(&client, &code, callbacks(), None).unwrap();
     let to_client = listener.accept(callbacks()).unwrap();
     let next = |connection: &axt_protocol::Connection<AppStore>| {
         connection

@@ -5,10 +5,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::Sender;
 
-use super::others::{change_of_layer, layer_before, layer_changed, take_forwarded};
+use super::others::{change_of_layer, layer_before, layer_changed, owe_later, take_forwarded};
+use super::proposals::showable;
 use super::{
-    AxtNode, RecordChange, RecordChangeKind, Signer, Store, axt_body, load_own_set, now_ms,
-    own_chain, revised_manifest, written_with,
+    AxtNode, ProposalHandlers, RecordChange, RecordChangeKind, Signer, Store, axt_body,
+    load_own_set, now_ms, own_chain, revised_manifest, written_with,
 };
 use crate::connection::Callbacks;
 use crate::device_sets::Key;
@@ -66,7 +67,11 @@ fn recoded(bytes: &[u8], from: Option<&Schema>, to: &Schema) -> Option<Vec<u8>> 
 /// The record that the state `held` of a record of the set holds, as `reader` reads it,
 /// or as the type it was last written with; `None` for a record held incompletely or
 /// whose schemas the device does not hold.
-fn record_value(held: &Held, device: &Device, reader: Option<&TypeDescription>) -> Option<Value> {
+pub(super) fn record_value(
+    held: &Held,
+    device: &Device,
+    reader: Option<&TypeDescription>,
+) -> Option<Value> {
     let base_print = written_with(held);
     let base = Schema::parse(&device.schema(&base_print)?).ok()?;
     let mut writers: BTreeMap<SchemaPrint, Schema> = BTreeMap::new();
@@ -255,8 +260,9 @@ pub(crate) fn in_device<S: Store, T>(
     let mut sent = device.pass_days_to(day_of(context.now))?;
     let (value, more) = step(store, &mut device, &context.readers)?;
     sent.extend(more);
-    // The node acknowledges the messages of other apps itself.
-    device.drop_app_acks();
+    // The node acknowledges the messages of other apps itself; the further ACKs owed
+    // to them wait in the store for the next live connection (axtrs-34).
+    owe_later(store, &mut device)?;
     device.save(store, &snapshot)?;
     let passed = device.take_passed();
     Ok((
@@ -429,17 +435,27 @@ impl<S: Store> AxtNode<S> {
     /// connection, in one transaction of the store: a record it changes goes to
     /// `on_record`, and the acknowledgements it owes go out once the transaction is
     /// committed. A record the app rejects with an AXT error is reported to `peer` with
-    /// an `ERROR` of its code instead; a failure of the store is the caller's.
+    /// an `ERROR` of its code instead; a failure of the store is the caller's. A kept
+    /// proposal of another app that the step makes one to show goes to the `on_proposal`
+    /// of `proposals` after the transaction (`spec/shares.md`, section 17.1).
     pub(crate) fn sibling_message(
         &mut self,
         peer: Key,
         m: &[u8],
         callbacks: &mut Callbacks<S>,
+        proposals: Option<&ProposalHandlers<S>>,
     ) -> Result<(), Error> {
         let own_name = hex(&self.public_key);
         let policy = self.policy;
         let mut rejected = false;
         let result = self.device_step(|store, device, readers| {
+            let shown_before: BTreeSet<Vec<u8>> = match proposals {
+                Some(handlers) => showable(store, device, readers, handlers)?
+                    .into_iter()
+                    .map(|(raw, _)| raw)
+                    .collect(),
+                None => BTreeSet::new(),
+            };
             let id = change_of_record(m);
             let layer = change_of_layer(m);
             let forwarded = forwarded(m);
@@ -482,10 +498,31 @@ impl<S: Store> AxtNode<S> {
                 rejected = matches!(e, Error::Axt { .. });
                 return Err(e);
             }
+            // The further ACKs owed to other apps wait for a live connection with
+            // them (axtrs-34).
+            owe_later(store, device)?;
             sent.extend(device.flush_acks()?);
-            Ok(((), sent))
+            // The proposals shown from now on: those whose record or forward the step
+            // brought, and a copy that took the place of the one held.
+            let shown_now = match proposals {
+                Some(handlers) => showable(store, device, readers, handlers)?
+                    .into_iter()
+                    .filter(|(raw, _)| !shown_before.contains(raw))
+                    .map(|(_, proposal)| proposal)
+                    .collect(),
+                None => Vec::new(),
+            };
+            Ok((shown_now, sent))
         });
         match result {
+            Ok(shown_now) => {
+                if let Some(handlers) = proposals {
+                    for proposal in &shown_now {
+                        (handlers.on_proposal)(proposal);
+                    }
+                }
+                Ok(())
+            }
             Err(Error::Axt {
                 code,
                 message,
@@ -493,7 +530,7 @@ impl<S: Store> AxtNode<S> {
             }) if rejected => self.device_step(|_, device, _| {
                 Ok(((), vec![device.report_rejection(code, &message, field, m)?]))
             }),
-            result => result,
+            Err(e) => Err(e),
         }
     }
 }

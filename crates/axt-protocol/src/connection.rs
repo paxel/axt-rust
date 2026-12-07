@@ -49,7 +49,9 @@ use crate::limits::{
 };
 use crate::live_session::LiveApp;
 use crate::local::{self, Role, Session};
-use crate::node::{AxtNode, OutgoingRecord, RecordChange, Store, new_record_id, own_chain};
+use crate::node::{
+    AxtNode, OutgoingRecord, ProposalHandlers, RecordChange, Store, new_record_id, own_chain,
+};
 use crate::qr::{QrLocal, QrPayload};
 use crate::records::Outcome;
 use crate::signing::{short_fingerprint, verify_live_message};
@@ -214,6 +216,8 @@ pub struct Listener<S: Store> {
     timing: Timing,
     /// The text of the join code it shows, and the code's state.
     join: Option<(String, Arc<Mutex<JoinCode>>)>,
+    /// The handlers of the proposals of other apps that its connections take.
+    proposals: Option<ProposalHandlers<S>>,
 }
 
 impl<S: Store> Drop for Listener<S> {
@@ -268,7 +272,7 @@ impl<S: Store + Send + 'static> Listener<S> {
         Ok(Connection::start(
             Arc::clone(&self.node),
             start,
-            callbacks,
+            (callbacks, self.proposals.clone()),
             self.timing,
         ))
     }
@@ -285,6 +289,12 @@ impl<S: Store + Send + 'static> AxtNode<S> {
     /// client is processed before the answer. The code adds one device, and is shown
     /// until the listener is dropped.
     ///
+    /// With `proposals`, its connections take the proposals of other apps for the app's
+    /// records (`spec/shares.md`, sections 12 to 18): a `PROPOSAL` of the other app is
+    /// taken, shown through the handlers' `on_proposal` and listed by
+    /// [`AxtNode::proposals`]. With `None`, every valid `PROPOSAL` is answered with
+    /// `PROPOSALS_NOT_TAKEN`.
+    ///
     /// # Errors
     ///
     /// When the address cannot be bound or the certificate cannot be made; with `join`,
@@ -297,8 +307,11 @@ impl<S: Store + Send + 'static> AxtNode<S> {
         node: &Arc<Mutex<Self>>,
         address: impl ToSocketAddrs,
         join: bool,
+        proposals: Option<ProposalHandlers<S>>,
     ) -> io::Result<Listener<S>> {
-        Self::listen_with(node, address, join, Timing::SPEC)
+        let mut listener = Self::listen_with(node, address, join, Timing::SPEC)?;
+        listener.proposals = proposals;
+        Ok(listener)
     }
 
     /// [`AxtNode::listen`] with the times `timing`.
@@ -322,6 +335,7 @@ impl<S: Store + Send + 'static> AxtNode<S> {
             certificate,
             timing,
             join: None,
+            proposals: None,
         };
         if !join {
             return Ok(listener);
@@ -371,6 +385,10 @@ impl<S: Store + Send + 'static> AxtNode<S> {
     /// a new signing key; until then the library refuses to send anything else with
     /// this key (`spec/keys.md`, section 5.2).
     ///
+    /// With `proposals`, the connection takes the proposals of other apps for the app's
+    /// records, as [`AxtNode::listen`] says; with `None`, every valid `PROPOSAL` is
+    /// answered with `PROPOSALS_NOT_TAKEN`.
+    ///
     /// The connection runs on its own thread; [`ConnectionEvent::Opened`] or
     /// [`ConnectionEvent::Closed`] tells how it went.
     ///
@@ -386,15 +404,27 @@ impl<S: Store + Send + 'static> AxtNode<S> {
         node: &Arc<Mutex<Self>>,
         code: &QrPayload,
         callbacks: Callbacks<S>,
+        proposals: Option<ProposalHandlers<S>>,
     ) -> io::Result<Connection<S>> {
-        Self::connect_with(node, code, callbacks, Timing::SPEC)
+        Self::connect_handling(node, code, (callbacks, proposals), Timing::SPEC)
     }
 
-    /// [`AxtNode::connect`] with the times `timing`.
+    /// [`AxtNode::connect`] with the times `timing`, without proposals.
+    #[cfg(test)]
     pub(crate) fn connect_with(
         node: &Arc<Mutex<Self>>,
         code: &QrPayload,
         callbacks: Callbacks<S>,
+        timing: Timing,
+    ) -> io::Result<Connection<S>> {
+        Self::connect_handling(node, code, (callbacks, None), timing)
+    }
+
+    /// [`AxtNode::connect`] with the handlers of proposals and the times `timing`.
+    pub(crate) fn connect_handling(
+        node: &Arc<Mutex<Self>>,
+        code: &QrPayload,
+        callbacks: (Callbacks<S>, Option<ProposalHandlers<S>>),
         timing: Timing,
     ) -> io::Result<Connection<S>> {
         let local = code.local.as_ref().ok_or_else(|| {
@@ -501,6 +531,9 @@ struct Inner {
     join_answer: Option<bool>,
     /// Whether the connection has ended.
     ended: bool,
+    /// Every message of the other app, for the tests.
+    #[cfg(test)]
+    received: Vec<Vec<u8>>,
 }
 
 /// One live connection with another app (`spec/transports.md`, section 4).
@@ -534,7 +567,7 @@ impl<S: Store + Send + 'static> Connection<S> {
     fn start(
         node: Arc<Mutex<AxtNode<S>>>,
         start: Start,
-        callbacks: Callbacks<S>,
+        (callbacks, proposals): (Callbacks<S>, Option<ProposalHandlers<S>>),
         timing: Timing,
     ) -> Self {
         let inner = Arc::new(Mutex::new(Inner::default()));
@@ -544,6 +577,8 @@ impl<S: Store + Send + 'static> Connection<S> {
             inner: Arc::clone(&inner),
             events,
             callbacks,
+            proposals,
+            replies_checked: false,
             timing,
             expected: None,
             asked: false,
@@ -853,6 +888,11 @@ struct Runner<S: Store> {
     inner: Arc<Mutex<Inner>>,
     events: Sender<ConnectionEvent>,
     callbacks: Callbacks<S>,
+    /// The handlers of the proposals of other apps, if the app takes them.
+    proposals: Option<ProposalHandlers<S>>,
+    /// Whether the replies owed to the other app's device were looked for since its
+    /// `MANIFEST` came.
+    replies_checked: bool,
     timing: Timing,
     /// The `signing_key` of the code a client scanned.
     expected: Option<Key>,
@@ -1095,6 +1135,7 @@ impl<S: Store> Runner<S> {
                 break end;
             }
             self.replay_held();
+            self.owed_replies();
             self.after_messages();
             if self.removed() {
                 break End::Removed;
@@ -1260,7 +1301,7 @@ impl<S: Store> Runner<S> {
         let peer = lock(&self.inner).peer?;
         let result = match kind {
             Some(Kind::DeviceAdd | Kind::DeviceRemove) => node.live_chain(message),
-            _ => node.sibling_message(peer, message, &mut self.callbacks),
+            _ => node.sibling_message(peer, message, &mut self.callbacks, self.proposals.as_ref()),
         };
         if let Err(e) = result {
             drop(node);
@@ -1277,6 +1318,8 @@ impl<S: Store> Runner<S> {
 
     /// Processes one message of the other app.
     fn on_message(&mut self, message: &[u8]) -> Option<End> {
+        #[cfg(test)]
+        lock(&self.inner).received.push(message.to_vec());
         match &self.join {
             Some(Join::Member {
                 answered: false, ..
@@ -1340,7 +1383,7 @@ impl<S: Store> Runner<S> {
             });
             return Some(End::Close);
         }
-        match node.live_message(live, message, &mut self.callbacks) {
+        match node.live_message(live, message, &mut self.callbacks, self.proposals.as_ref()) {
             Ok(received) => {
                 outgoing.extend(received.replies);
                 if received.close {
@@ -1624,6 +1667,26 @@ impl<S: Store> Runner<S> {
 
     /// After the messages of a read: the acknowledgements owed, which go out at once,
     /// well within `protocol.ack_wait`, and the events of the app of the connection.
+    /// The `PROPOSAL_REPLY` messages owed to the other app's device go out once its
+    /// `MANIFEST` is in, and later as soon as the app's user answers
+    /// (`spec/shares.md`, section 17.1).
+    fn owed_replies(&mut self) {
+        let mut node = lock(&self.node);
+        let mut inner = lock(&self.inner);
+        let Some(peer) = inner.peer else {
+            return;
+        };
+        let ready = inner.accepted && inner.live.as_ref().is_some_and(LiveApp::has_peer_manifest);
+        if !ready || (self.replies_checked && !node.replies_wait_for(&peer)) {
+            return;
+        }
+        self.replies_checked = true;
+        // A failure of the store leaves them for the next look.
+        if let Ok(replies) = node.take_replies(&peer) {
+            inner.outgoing.extend(replies);
+        }
+    }
+
     fn after_messages(&mut self) {
         let mut events = Vec::new();
         let stale;

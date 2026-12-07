@@ -37,6 +37,9 @@ pub(crate) struct Received {
     pub(crate) close: bool,
     /// The messages the app sends in reply.
     pub(crate) replies: Vec<Vec<u8>>,
+    /// A `PROPOSAL` of the other app after its valid `MANIFEST`, which the node processes
+    /// (`spec/shares.md`, section 13.3).
+    pub(crate) proposal: bool,
 }
 
 /// An entry of an `ACK`.
@@ -389,6 +392,12 @@ impl LiveApp {
         self.owed_acks.pop();
     }
 
+    /// It owes the acknowledgements `entries` as well, such as the further ones of
+    /// outcomes decided later (section 7.3).
+    pub(crate) fn owe(&mut self, entries: Vec<AckEntry>) {
+        self.owed_acks.extend(entries);
+    }
+
     /// Whether it owes acknowledgements.
     pub(crate) fn owes_acks(&self) -> bool {
         !self.owed_acks.is_empty()
@@ -674,9 +683,9 @@ impl LiveApp {
             self.current.clear();
         }
         Ok(Received {
-            outcome: None,
             close,
             replies,
+            ..Received::default()
         })
     }
 
@@ -727,6 +736,10 @@ impl LiveApp {
             Kind::Data | Kind::Delete | Kind::Withdraw => self.on_record(envelope),
             // Only between the devices of one set (sync.md, section 7.1).
             Kind::Change | Kind::Resync | Kind::Forward => Err(reject(ErrorCode::InvalidMessage)),
+            Kind::Proposal => Ok(Received {
+                proposal: true,
+                ..Received::default()
+            }),
             _ => Ok(Received::default()),
         }
     }
