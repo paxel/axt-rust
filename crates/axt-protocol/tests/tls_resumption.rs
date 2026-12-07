@@ -127,7 +127,7 @@ fn closed(connection: &Connection<AppStore>) {
 #[test]
 fn the_node_as_server_resumes_no_session_a_client_offers() {
     let node = node();
-    let listener = AxtNode::listen(&node, "127.0.0.1:0", false).unwrap();
+    let listener = AxtNode::listen(&node, "127.0.0.1:0", false, None).unwrap();
     let port = listener.local_addr().unwrap().port().to_string();
     let Some(child) = peer(&["client", &port]) else {
         return;
@@ -181,7 +181,7 @@ fn the_node_as_client_resumes_no_session_of_a_server() {
     };
     let node = node();
     for _ in 0..2 {
-        closed(&AxtNode::connect(&node, &code, callbacks()).unwrap());
+        closed(&AxtNode::connect(&node, &code, callbacks(), None).unwrap());
     }
     stdout.read_to_string(&mut printed).unwrap();
     let printed = lines(child, &printed);

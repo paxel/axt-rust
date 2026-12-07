@@ -289,6 +289,12 @@ impl<S: Store + Send + 'static> AxtNode<S> {
     /// client is processed before the answer. The code adds one device, and is shown
     /// until the listener is dropped.
     ///
+    /// With `proposals`, its connections take the proposals of other apps for the app's
+    /// records (`spec/shares.md`, sections 12 to 18): a `PROPOSAL` of the other app is
+    /// taken, shown through the handlers' `on_proposal` and listed by
+    /// [`AxtNode::proposals`]. With `None`, every valid `PROPOSAL` is answered with
+    /// `PROPOSALS_NOT_TAKEN`.
+    ///
     /// # Errors
     ///
     /// When the address cannot be bound or the certificate cannot be made; with `join`,
@@ -301,27 +307,10 @@ impl<S: Store + Send + 'static> AxtNode<S> {
         node: &Arc<Mutex<Self>>,
         address: impl ToSocketAddrs,
         join: bool,
-    ) -> io::Result<Listener<S>> {
-        Self::listen_with(node, address, join, Timing::SPEC)
-    }
-
-    /// [`AxtNode::listen`], whose connections take the proposals of other apps for the
-    /// app's records with `proposals` (`spec/shares.md`, sections 12 to 18): a
-    /// `PROPOSAL` of the other app is taken, shown through the handlers' `on_proposal`
-    /// and listed by [`AxtNode::proposals`]. Without them, as with [`AxtNode::listen`],
-    /// every valid `PROPOSAL` is answered with `PROPOSALS_NOT_TAKEN`.
-    ///
-    /// # Errors
-    ///
-    /// Those of [`AxtNode::listen`].
-    pub fn listen_taking_proposals(
-        node: &Arc<Mutex<Self>>,
-        address: impl ToSocketAddrs,
-        join: bool,
-        proposals: ProposalHandlers<S>,
+        proposals: Option<ProposalHandlers<S>>,
     ) -> io::Result<Listener<S>> {
         let mut listener = Self::listen_with(node, address, join, Timing::SPEC)?;
-        listener.proposals = Some(proposals);
+        listener.proposals = proposals;
         Ok(listener)
     }
 
@@ -396,6 +385,10 @@ impl<S: Store + Send + 'static> AxtNode<S> {
     /// a new signing key; until then the library refuses to send anything else with
     /// this key (`spec/keys.md`, section 5.2).
     ///
+    /// With `proposals`, the connection takes the proposals of other apps for the app's
+    /// records, as [`AxtNode::listen`] says; with `None`, every valid `PROPOSAL` is
+    /// answered with `PROPOSALS_NOT_TAKEN`.
+    ///
     /// The connection runs on its own thread; [`ConnectionEvent::Opened`] or
     /// [`ConnectionEvent::Closed`] tells how it went.
     ///
@@ -411,26 +404,13 @@ impl<S: Store + Send + 'static> AxtNode<S> {
         node: &Arc<Mutex<Self>>,
         code: &QrPayload,
         callbacks: Callbacks<S>,
+        proposals: Option<ProposalHandlers<S>>,
     ) -> io::Result<Connection<S>> {
-        Self::connect_with(node, code, callbacks, Timing::SPEC)
+        Self::connect_handling(node, code, (callbacks, proposals), Timing::SPEC)
     }
 
-    /// [`AxtNode::connect`], whose connection takes the proposals of other apps for the
-    /// app's records with `proposals`, as [`AxtNode::listen_taking_proposals`] says.
-    ///
-    /// # Errors
-    ///
-    /// Those of [`AxtNode::connect`].
-    pub fn connect_taking_proposals(
-        node: &Arc<Mutex<Self>>,
-        code: &QrPayload,
-        callbacks: Callbacks<S>,
-        proposals: ProposalHandlers<S>,
-    ) -> io::Result<Connection<S>> {
-        Self::connect_handling(node, code, (callbacks, Some(proposals)), Timing::SPEC)
-    }
-
-    /// [`AxtNode::connect`] with the times `timing`.
+    /// [`AxtNode::connect`] with the times `timing`, without proposals.
+    #[cfg(test)]
     pub(crate) fn connect_with(
         node: &Arc<Mutex<Self>>,
         code: &QrPayload,

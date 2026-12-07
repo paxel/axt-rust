@@ -80,8 +80,8 @@ fn connect(
     app: &App,
     first: bool,
 ) -> (Connection<MemoryStore>, Connection<MemoryStore>) {
-    let mut listener = AxtNode::listen_with(b, "127.0.0.1:0", false, FAST).unwrap();
-    listener.proposals = Some(app.handlers());
+    // The public entry point, with the times of the specification on B's side.
+    let listener = AxtNode::listen(b, "127.0.0.1:0", false, Some(app.handlers())).unwrap();
     let address = listener.local_addr().unwrap();
     let b_key = TestKey::named("node b").public;
     let to_b =
@@ -193,7 +193,7 @@ fn a_name() -> String {
 #[test]
 fn without_handlers_a_proposal_gets_proposals_not_taken_and_no_ack() {
     let (b, a) = owner_and_proposer();
-    let listener = AxtNode::listen_with(&b, "127.0.0.1:0", false, FAST).unwrap();
+    let listener = AxtNode::listen(&b, "127.0.0.1:0", false, None).unwrap();
     let address = listener.local_addr().unwrap();
     let b_key = TestKey::named("node b").public;
     let to_b =
@@ -392,4 +392,48 @@ fn a_repeat_of_an_answered_proposal_gets_the_reply_again() {
     to_b.close();
     closed(&to_b);
     closed(&from_a);
+}
+
+#[test]
+fn the_owner_that_connects_takes_a_proposal_and_replies_in_the_same_connection() {
+    let (b, a) = owner_and_proposer();
+    let app = App::default();
+    *app.shared.lock().unwrap() = true;
+    let listener = AxtNode::listen_with(&a, "127.0.0.1:0", false, FAST).unwrap();
+    let address = listener.local_addr().unwrap();
+    let a_key = TestKey::named("node a").public;
+    // B scanned A's code, which accepts A's key.
+    let to_a = AxtNode::connect(
+        &b,
+        &code(a_key, address),
+        callbacks(&Got::default()),
+        Some(app.handlers()),
+    )
+    .unwrap();
+    let from_b = listener.accept(callbacks(&Got::default())).unwrap();
+    wait_for(&from_b, |e| {
+        matches!(e, ConnectionEvent::KeyUnknown { .. }).then_some(())
+    });
+    from_b.accept_key().unwrap();
+    wait_for(&from_b, |e| {
+        matches!(e, ConnectionEvent::Ready).then_some(())
+    });
+    wait_for(&to_a, |e| matches!(e, ConnectionEvent::Ready).then_some(()));
+
+    send_raw(&from_b, proposal("eggs"));
+    let shown = wait_shown(&app);
+    assert_eq!(shown.fields[0].value, Some(Value::String("eggs".into())));
+    let mut owner = b.lock().unwrap();
+    let value = owner
+        .answer_proposal(&app.handlers(), &a_name(), PROPOSAL_ID, false)
+        .unwrap();
+    *app.answer.lock().unwrap() = Some(false);
+    drop(owner);
+    assert_eq!(value, None);
+    let replies = wait_got(&from_b, Kind::ProposalReply);
+    assert_eq!(answer_of(&replies[0]), "DECLINED");
+    assert!(got_of(&from_b, Kind::Error).is_empty());
+    from_b.close();
+    closed(&from_b);
+    closed(&to_a);
 }
