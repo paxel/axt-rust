@@ -1105,7 +1105,7 @@ impl Device {
             let took = self.manifest_of(signer, &envelope.body, m, None, !file)?;
             return Ok((Taken::Kept(took), self.send_due()?));
         }
-        // The node passes no `PROPOSAL` on in live use (axtrs-29).
+        // The node keeps a `PROPOSAL` it took in live use with `keep_taken` (axtrs-35).
         #[cfg(feature = "conformance")]
         if kind == Kind::Proposal {
             return self.take_proposal(m, serial);

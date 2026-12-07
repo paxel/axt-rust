@@ -44,9 +44,12 @@ pub struct ProposalHandlers<S> {
     pub may_propose: MayPropose<S>,
     /// The answer the app's records hold to a proposal.
     pub answer_of: AnswerOf<S>,
-    /// Gets each proposal the node takes from the proposer in a live connection, after
-    /// the store's transaction. It must not call a method of the node or of the
-    /// connection, whose locks its thread holds.
+    /// Gets each proposal the node takes from the proposer in a live connection, and
+    /// each that a device of the app's set took and forwarded, once the merge with that
+    /// device makes it one to show: its record is there and the sender may propose for
+    /// it (`spec/shares.md`, section 17.1); again for a copy that takes the place of the
+    /// one held. It gets it after the store's transaction, and must not call a method of
+    /// the node or of the connection, whose locks its thread holds.
     pub on_proposal: OnProposal,
 }
 
@@ -186,6 +189,48 @@ fn shown(
             }
         })
         .collect()
+}
+
+/// The kept `PROPOSAL` messages that the device shows now, each with its proposal
+/// (`spec/shares.md`, section 17.1): of a current key of a sender the node knows, whose
+/// record is there and not deleted, whose answer the app's records do not hold, and whose
+/// sender may propose for the record. Asks `handlers` and changes nothing.
+pub(super) fn showable<S: Store>(
+    store: &S,
+    device: &Device,
+    readers: &BTreeMap<String, TypeDescription>,
+    handlers: &ProposalHandlers<S>,
+) -> Result<Vec<(Vec<u8>, Proposal)>, Error> {
+    let receiver = load_receiver(store)?;
+    let mut out = Vec::new();
+    for (raw, _) in device.kept_proposals() {
+        let Some((envelope, proposal_id, entries)) = proposal_parts(&raw) else {
+            continue;
+        };
+        let (Some(known), Some(rec)) = (
+            receiver.current_sender_of(&envelope.sender),
+            envelope.record,
+        ) else {
+            continue;
+        };
+        let Some(held) = device.record(&rec.id).filter(|h| !h.full.state.deleted()) else {
+            continue;
+        };
+        if (handlers.answer_of)(store, &known.name, &proposal_id).is_some()
+            || !(handlers.may_propose)(store, &known.name, &rec.id)
+        {
+            continue;
+        }
+        let proposal = Proposal {
+            sender: known.name.clone(),
+            proposal_id,
+            fields: shown(&entries, Some(held), device, readers),
+            id: rec.id,
+            version: rec.version,
+        };
+        out.push((raw, proposal));
+    }
+    Ok(out)
 }
 
 /// The answer as its symbol.
@@ -363,7 +408,8 @@ impl<S: Store> AxtNode<S> {
     /// sender the app knows. The node
     /// asks `handlers` about each: one whose answer the app's records hold, one whose
     /// record is no longer there, and one whose sender may no longer propose for it are
-    /// dropped without a reply (section 15.4), and one whose key the proposer removed.
+    /// dropped without a reply (section 15.4), and one whose key the proposer removed;
+    /// one whose record has not reached this device yet waits for it.
     ///
     /// # Errors
     ///
@@ -397,10 +443,12 @@ impl<S: Store> AxtNode<S> {
                     );
                     continue;
                 }
-                let held = device
-                    .record(&rec.id)
-                    .filter(|h| !h.full.state.deleted())
-                    .cloned();
+                // A proposal whose record has not reached the device yet waits for it,
+                // as one forwarded before the record's CHANGE (section 17.1).
+                let Some(there) = device.record(&rec.id).cloned() else {
+                    continue;
+                };
+                let held = (!there.full.state.deleted()).then_some(there);
                 let allowed = held.is_some() && (handlers.may_propose)(store, &known.name, &rec.id);
                 if held.is_some() {
                     sent.extend(

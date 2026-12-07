@@ -1301,7 +1301,7 @@ impl<S: Store> Runner<S> {
         let peer = lock(&self.inner).peer?;
         let result = match kind {
             Some(Kind::DeviceAdd | Kind::DeviceRemove) => node.live_chain(message),
-            _ => node.sibling_message(peer, message, &mut self.callbacks),
+            _ => node.sibling_message(peer, message, &mut self.callbacks, self.proposals.as_ref()),
         };
         if let Err(e) = result {
             drop(node);

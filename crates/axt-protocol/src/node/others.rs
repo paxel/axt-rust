@@ -179,10 +179,11 @@ fn sender_name_of<S: Store>(store: &mut S, key: &Key) -> Result<Option<String>, 
 
 /// What a sibling forwarded and the device processed to `APPLIED`, `raw` with the text
 /// of the writer schema of a `DATA`, through the node's own path: a chain message goes
-/// into the known senders, and a record message into the records of its sender, and to
-/// `on_record` with the node's outcome when it changes what the app holds
-/// (`spec/sync.md`, section 19). Nothing goes to the inner sender. A record message the
-/// node cannot take, such as one of a type it cannot read, stays with the device alone.
+/// into the known senders, a record message into the records of its sender, and to
+/// `on_record` with the node's outcome when it changes what the app holds, and the signer
+/// of a `PROPOSAL` into the known senders (`spec/sync.md`, section 19). Nothing goes to
+/// the inner sender. A record message the node cannot take, such as one of a type it
+/// cannot read, stays with the device alone.
 pub(crate) fn take_forwarded<S: Store>(
     store: &mut S,
     readers: &std::collections::BTreeMap<String, TypeDescription>,
@@ -202,6 +203,9 @@ pub(crate) fn take_forwarded<S: Store>(
             }
             return Ok(());
         }
+        // A PROPOSAL makes its signer a known sender, whose proposals the node's own
+        // path shows (section 19.2; `spec/shares.md`, section 17.1; axtrs-31).
+        Kind::Proposal => return sender_name_of(store, &envelope.sender).map(|_| ()),
         Kind::Data => RecordKind::Data,
         Kind::Delete => RecordKind::Delete,
         Kind::Withdraw => RecordKind::Withdraw,

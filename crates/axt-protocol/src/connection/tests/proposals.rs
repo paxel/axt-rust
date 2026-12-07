@@ -16,6 +16,9 @@ struct App {
     shared: Arc<Mutex<bool>>,
     answer: Arc<Mutex<Option<bool>>>,
     shown: Arc<Mutex<Vec<Proposal>>>,
+    /// What the app was shown, in order: "proposal" for each proposal, and "record" for
+    /// each record of [`logging`] callbacks that share the log.
+    log: Arc<Mutex<Vec<&'static str>>>,
 }
 
 impl App {
@@ -23,10 +26,26 @@ impl App {
         let shared = Arc::clone(&self.shared);
         let answer = Arc::clone(&self.answer);
         let shown = Arc::clone(&self.shown);
+        let log = Arc::clone(&self.log);
         ProposalHandlers {
             may_propose: Arc::new(move |_, _, id| id == ID && *shared.lock().unwrap()),
             answer_of: Arc::new(move |_, _, _| *answer.lock().unwrap()),
-            on_proposal: Arc::new(move |p| shown.lock().unwrap().push(p.clone())),
+            on_proposal: Arc::new(move |p| {
+                log.lock().unwrap().push("proposal");
+                shown.lock().unwrap().push(p.clone());
+            }),
+        }
+    }
+
+    /// Callbacks that log each record the app gets in its log.
+    fn logging(&self) -> Callbacks<MemoryStore> {
+        let log = Arc::clone(&self.log);
+        Callbacks {
+            on_record: Box::new(move |_, _| {
+                log.lock().unwrap().push("record");
+                Ok(())
+            }),
+            current_value: Box::new(|_, _, _| Ok(None)),
         }
     }
 }
@@ -105,8 +124,13 @@ fn proposal(text: &str) -> Vec<u8> {
 
 /// As [`proposal`], for the record `id` under the proposal id `proposal_id`.
 fn proposal_for(id: &str, proposal_id: &str, text: &str) -> Vec<u8> {
-    let a = TestKey::named("node a");
-    let b = TestKey::named("node b").public;
+    proposal_from("node a", "node b", id, proposal_id, text)
+}
+
+/// As [`proposal_for`], of the app `from` to the device `to`.
+fn proposal_from(from: &str, to: &str, id: &str, proposal_id: &str, text: &str) -> Vec<u8> {
+    let a = TestKey::named(from);
+    let b = TestKey::named(to).public;
     let memo = memo();
     let value = memo
         .schema()
@@ -436,4 +460,249 @@ fn the_owner_that_connects_takes_a_proposal_and_replies_in_the_same_connection()
     from_b.close();
     closed(&from_b);
     closed(&to_a);
+}
+
+/// The devices "node a" and "node b" of one set, which take proposals for memos, with the
+/// memo `ID` on A; the proposer "node c".
+fn owner_set_and_proposer() -> (Node, Node, Node) {
+    use crate::device_sets::fixtures::device_add;
+    let chain = device_add(&TestKey::named("node a"), &TestKey::named("node b"));
+    let device = |name: &str| {
+        let mut node = open(name, owner_manifest("Owner"), vec![memo()]);
+        node.live_chain(&chain).unwrap();
+        node
+    };
+    let mut a = device("node a");
+    a.create(ID, &memo(), &memo_value("milk", "two")).unwrap();
+    let b = device("node b");
+    let c = open(
+        "node c",
+        manifest("Proposer", &["org.example.Memo"]),
+        vec![memo()],
+    );
+    (
+        Arc::new(Mutex::new(a)),
+        Arc::new(Mutex::new(b)),
+        Arc::new(Mutex::new(c)),
+    )
+}
+
+/// A listens with `app`'s handlers.
+fn listen_taking(a: &Node, app: &App) -> Listener<MemoryStore> {
+    let mut listener = AxtNode::listen_with(a, "127.0.0.1:0", false, FAST).unwrap();
+    listener.proposals = Some(app.handlers());
+    listener
+}
+
+/// B, which takes proposals with `b_app`'s handlers and logs its records in its log,
+/// connects to its sibling A, which listens on `listener`.
+fn connect_sibling(
+    listener: &Listener<MemoryStore>,
+    b: &Node,
+    b_app: &App,
+) -> (Connection<MemoryStore>, Connection<MemoryStore>) {
+    let a_key = TestKey::named("node a").public;
+    let to_a = AxtNode::connect_handling(
+        b,
+        &code(a_key, listener.local_addr().unwrap()),
+        (b_app.logging(), Some(b_app.handlers())),
+        FAST,
+    )
+    .unwrap();
+    let from_b = listener.accept(callbacks(&Got::default())).unwrap();
+    for connection in [&to_a, &from_b] {
+        wait_for(connection, |e| match e {
+            ConnectionEvent::Opened { .. } => Some(()),
+            ConnectionEvent::KeyUnknown { .. } | ConnectionEvent::Failed { .. } => {
+                panic!("{e:?}")
+            }
+            _ => None,
+        });
+    }
+    (to_a, from_b)
+}
+
+/// The proposer C connects to the device `to` that listens on `listener`; the user
+/// accepts C's key there when `first`.
+fn connect_proposer(
+    listener: &Listener<MemoryStore>,
+    c: &Node,
+    to: &str,
+    first: bool,
+) -> (Connection<MemoryStore>, Connection<MemoryStore>) {
+    let key = TestKey::named(to).public;
+    let c_to = AxtNode::connect_with(
+        c,
+        &code(key, listener.local_addr().unwrap()),
+        callbacks(&Got::default()),
+        FAST,
+    )
+    .unwrap();
+    let from_c = listener.accept(callbacks(&Got::default())).unwrap();
+    if first {
+        wait_for(&from_c, |e| {
+            matches!(e, ConnectionEvent::KeyUnknown { .. }).then_some(())
+        });
+        from_c.accept_key().unwrap();
+    }
+    wait_for(&c_to, |e| matches!(e, ConnectionEvent::Ready).then_some(()));
+    (c_to, from_c)
+}
+
+/// C's proposal to A for the memo `ID`.
+fn proposal_to_a() -> Vec<u8> {
+    proposal_from("node c", "node a", ID, PROPOSAL_ID, "eggs")
+}
+
+fn c_name() -> String {
+    hex(&TestKey::named("node c").public)
+}
+
+/// The kinds of the messages that `connection` got, a `FORWARD` as the kind of the
+/// message inside it.
+fn kinds_got(connection: &Connection<MemoryStore>) -> Vec<(Kind, Option<Kind>)> {
+    lock(&connection.inner)
+        .received
+        .iter()
+        .filter_map(|m| envelope::decode_message(m).ok())
+        .map(|e| {
+            let inner = (e.kind == Kind::Forward)
+                .then(|| envelope::decode_body(Kind::Forward, &e.body).ok())
+                .flatten()
+                .and_then(|body| match body.field("message") {
+                    Some(Value::Bytes(m)) => envelope::decode_message(m).ok().map(|i| i.kind),
+                    _ => None,
+                });
+            (e.kind, inner)
+        })
+        .collect()
+}
+
+#[test]
+fn a_proposal_taken_on_one_device_is_shown_on_its_sibling() {
+    let (a, b, c) = owner_set_and_proposer();
+    let (a_app, b_app) = (App::default(), App::default());
+    *a_app.shared.lock().unwrap() = true;
+    *b_app.shared.lock().unwrap() = true;
+    let listener = listen_taking(&a, &a_app);
+    let (to_a, from_b) = connect_sibling(&listener, &b, &b_app);
+    // B holds the memo before the proposal comes.
+    for _ in 0..1000 {
+        if !b_app.log.lock().unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(*b_app.log.lock().unwrap(), vec!["record"]);
+    let (c_to_a, from_c) = connect_proposer(&listener, &c, "node a", true);
+
+    send_raw(&c_to_a, proposal_to_a());
+    let on_a = wait_shown(&a_app);
+    let on_b = wait_shown(&b_app);
+    assert_eq!(on_b, on_a);
+    assert_eq!(on_b.sender, c_name());
+    assert_eq!(on_b.proposal_id, PROPOSAL_ID);
+    assert_eq!((on_b.id.as_str(), on_b.version), (ID, 1));
+    assert_eq!(on_b.fields[0].value, Some(Value::String("eggs".into())));
+    // It is open on B, and shown once.
+    let listed = b.lock().unwrap().proposals(&b_app.handlers()).unwrap();
+    assert_eq!(listed, vec![on_b]);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(b_app.shown.lock().unwrap().len(), 1);
+    // C gets nothing from B's side: no reply and no error.
+    assert!(got_of(&c_to_a, Kind::ProposalReply).is_empty());
+    assert!(got_of(&c_to_a, Kind::Error).is_empty());
+
+    for connection in [&c_to_a, &to_a] {
+        connection.close();
+        closed(connection);
+    }
+    closed(&from_c);
+    closed(&from_b);
+}
+
+#[test]
+fn a_forwarded_proposal_is_shown_on_the_sibling_only_once_its_record_is_there() {
+    let (a, b, c) = owner_set_and_proposer();
+    let (a_app, b_app) = (App::default(), App::default());
+    *a_app.shared.lock().unwrap() = true;
+    *b_app.shared.lock().unwrap() = true;
+    let listener = listen_taking(&a, &a_app);
+    // A takes C's proposal before B connects, so B gets both in one go.
+    let (c_to_a, from_c) = connect_proposer(&listener, &c, "node a", true);
+    send_raw(&c_to_a, proposal_to_a());
+    wait_shown(&a_app);
+
+    let (to_a, from_b) = connect_sibling(&listener, &b, &b_app);
+    let on_b = wait_shown(&b_app);
+    assert_eq!(on_b.sender, c_name());
+    assert_eq!(on_b.fields[0].value, Some(Value::String("eggs".into())));
+    // The forwarded PROPOSAL came before the memo's CHANGE, and B showed the proposal
+    // only after the memo.
+    let kinds = kinds_got(&to_a);
+    let forward = kinds
+        .iter()
+        .position(|k| *k == (Kind::Forward, Some(Kind::Proposal)))
+        .unwrap();
+    let change = kinds.iter().position(|k| k.0 == Kind::Change).unwrap();
+    assert!(forward < change, "{kinds:?}");
+    assert_eq!(*b_app.log.lock().unwrap(), vec!["record", "proposal"]);
+
+    for connection in [&c_to_a, &to_a] {
+        connection.close();
+        closed(connection);
+    }
+    closed(&from_c);
+    closed(&from_b);
+}
+
+#[test]
+fn a_proposal_answered_on_the_sibling_is_replied_to_by_it_alone() {
+    let (a, b, c) = owner_set_and_proposer();
+    let (a_app, b_app) = (App::default(), App::default());
+    *a_app.shared.lock().unwrap() = true;
+    *b_app.shared.lock().unwrap() = true;
+    let listener = listen_taking(&a, &a_app);
+    let (to_a, from_b) = connect_sibling(&listener, &b, &b_app);
+    let (c_to_a, from_c) = connect_proposer(&listener, &c, "node a", true);
+    send_raw(&c_to_a, proposal_to_a());
+    wait_shown(&a_app);
+    wait_shown(&b_app);
+
+    // The user declines on B; the app keeps the answer in its records, which reach A.
+    let value = b
+        .lock()
+        .unwrap()
+        .answer_proposal(&b_app.handlers(), &c_name(), PROPOSAL_ID, false)
+        .unwrap();
+    *b_app.answer.lock().unwrap() = Some(false);
+    *a_app.answer.lock().unwrap() = Some(false);
+    assert_eq!(value, None);
+    // A drops its open proposal without a reply.
+    assert!(
+        a.lock()
+            .unwrap()
+            .proposals(&a_app.handlers())
+            .unwrap()
+            .is_empty()
+    );
+
+    // B has no channel to C yet: the reply goes when C connects to B.
+    let b_listener = listen_taking(&b, &b_app);
+    let (c_to_b, from_c_on_b) = connect_proposer(&b_listener, &c, "node b", false);
+    let replies = wait_got(&c_to_b, Kind::ProposalReply);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(answer_of(&replies[0]), "DECLINED");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(got_of(&c_to_a, Kind::ProposalReply).is_empty());
+    assert!(got_of(&c_to_a, Kind::Error).is_empty());
+    assert!(got_of(&c_to_b, Kind::Error).is_empty());
+
+    for connection in [&c_to_b, &c_to_a, &to_a] {
+        connection.close();
+        closed(connection);
+    }
+    closed(&from_c_on_b);
+    closed(&from_c);
+    closed(&from_b);
 }
