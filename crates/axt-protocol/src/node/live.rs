@@ -6,9 +6,9 @@ use std::collections::BTreeSet;
 
 use super::others::{TAKEN, take_in_device, take_later};
 use super::{
-    AxtNode, OutgoingRecord, RecordChange, RecordChangeKind, Signer, Store, axt_body, index,
-    keep_received, load_held, load_own_set, load_receiver, now_ms, receive_chain_with_own_set,
-    record_messages, revised_manifest, save_held, save_senders,
+    AxtNode, OutgoingRecord, ProposalHandlers, RecordChange, RecordChangeKind, Signer, Store,
+    axt_body, index, keep_received, load_held, load_own_set, load_receiver, now_ms,
+    receive_chain_with_own_set, record_messages, revised_manifest, save_held, save_senders,
 };
 use crate::connection::Callbacks;
 use crate::device_sets::{Key, KeyState, KnownSender};
@@ -128,6 +128,7 @@ impl<S: Store> AxtNode<S> {
         live: &mut LiveApp,
         message: &[u8],
         callbacks: &mut Callbacks<S>,
+        proposals: Option<&ProposalHandlers<S>>,
     ) -> Result<Received, Error> {
         let record = envelope::decode_message(message).ok().and_then(|envelope| {
             let record = envelope.record?;
@@ -148,6 +149,17 @@ impl<S: Store> AxtNode<S> {
                     let received = live.receive(message)?;
                     keep_accepted(store, live)?;
                     Ok(received)
+                });
+            }
+            if envelope::decode_message(message).is_ok_and(|e| e.kind == Kind::Proposal) {
+                // A PROPOSAL to the app as the owner (`spec/shares.md`, section 13.3).
+                let received = live.receive(message)?;
+                if !received.proposal {
+                    return Ok(received);
+                }
+                return Ok(Received {
+                    replies: self.live_proposal(message, proposals)?,
+                    ..Received::default()
                 });
             }
             let Some(envelope) = envelope::decode_message(message)

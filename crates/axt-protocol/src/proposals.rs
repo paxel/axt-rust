@@ -1,18 +1,22 @@
 //! Proposals: a receiver proposes a change of a record to its owner, and the owner's
 //! user answers (AXT `spec/shares.md`, sections 12 to 20).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+#[cfg(feature = "conformance")]
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashSet};
 
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 
+#[cfg(feature = "conformance")]
 use crate::avro::split_single_object;
 use crate::device_sets::Key;
 use crate::ed25519;
 use crate::element_parts::{
-    PartName, decode_element_part, element_of, element_problem, encode_element_part,
-    goes_without_links, key_text, part_name,
+    PartName, decode_element_part, element_of, element_problem, goes_without_links, part_name,
 };
+#[cfg(feature = "conformance")]
+use crate::element_parts::{encode_element_part, key_text};
 use crate::envelope::{self, Envelope, Kind, RecordRef};
 use crate::error::{Error, ErrorCode};
 use crate::keys::SigningSeed;
@@ -21,7 +25,9 @@ use crate::limits::{
     SHARES_PROPOSAL_FIELD_NAME, SHARES_PROPOSAL_FIELDS, SHARES_PROPOSAL_VALUE_BYTES,
 };
 use crate::record_decoder::check_value;
-use crate::records::{ElementKey, element_lists_of, record_key, same_value, set_field};
+use crate::records::{ElementKey, element_lists_of, record_key};
+#[cfg(feature = "conformance")]
+use crate::records::{same_value, set_field};
 use crate::schema::Schema;
 use crate::schemas::axt_schema;
 use crate::signing::{signed_bytes_of_live_message, verify_live_message};
@@ -40,6 +46,7 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
+    #[cfg(feature = "conformance")]
     fn to_json(&self) -> Json {
         json!({"name": self.name, "schema": hex(&self.schema), "value": hex(&self.value)})
     }
@@ -139,7 +146,7 @@ fn list_of(value: Option<&Value>) -> &[Value] {
 }
 
 /// The entries of the body of a `PROPOSAL`.
-fn entries_of(body: &Value) -> Vec<Entry> {
+pub(crate) fn entries_of(body: &Value) -> Vec<Entry> {
     list_of(body.field("fields"))
         .iter()
         .map(|f| Entry {
@@ -152,6 +159,7 @@ fn entries_of(body: &Value) -> Vec<Entry> {
         .collect()
 }
 
+#[cfg(feature = "conformance")]
 /// The part of `name` up to the first `.` or `[`: the top-level field of a path.
 fn top_of(path: &str) -> &str {
     path.split(['.', '[']).next().unwrap_or(path)
@@ -192,6 +200,7 @@ pub(crate) struct OwnRecord {
     /// The full name of its type.
     pub(crate) type_name: String,
     /// Its version.
+    #[cfg(feature = "conformance")]
     pub(crate) version: i64,
     /// Whether it is deleted.
     pub(crate) deleted: bool,
@@ -211,6 +220,7 @@ pub(crate) struct OpenProposal {
     /// The id of the proposal's record.
     pub(crate) id: String,
     /// The record's version that the proposal was made for.
+    #[cfg(feature = "conformance")]
     pub(crate) version: i64,
     /// Its value bytes.
     pub(crate) value_bytes: usize,
@@ -267,6 +277,7 @@ impl Received {
     }
 }
 
+#[cfg(feature = "conformance")]
 /// What an answer of the owner's user made.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Answered {
@@ -278,6 +289,7 @@ pub(crate) struct Answered {
     pub(crate) update: Option<(i64, Value)>,
 }
 
+#[cfg(feature = "conformance")]
 impl Answered {
     fn not_made() -> Self {
         Self {
@@ -301,6 +313,7 @@ pub(crate) struct OwnerState {
     /// Its records.
     pub(crate) records: Vec<OwnRecord>,
     /// Its reader schema texts by type, if it has its own.
+    #[cfg(feature = "conformance")]
     pub(crate) readers: Option<BTreeMap<String, String>>,
     /// The open proposals.
     pub(crate) open: Vec<OpenProposal>,
@@ -323,6 +336,7 @@ pub(crate) struct ProposalOwner {
     receivers: Vec<ProposalReceiver>,
     /// Its records.
     pub(crate) records: Vec<OwnRecord>,
+    #[cfg(feature = "conformance")]
     readers: Option<BTreeMap<String, String>>,
     /// The open proposals.
     pub(crate) open: Vec<OpenProposal>,
@@ -356,6 +370,7 @@ impl ProposalOwner {
             schemas,
             receivers: state.receivers,
             records: state.records,
+            #[cfg(feature = "conformance")]
             readers: state.readers,
             open: state.open,
             answers: state.answers,
@@ -375,6 +390,7 @@ impl ProposalOwner {
             .find(|r| r.current.contains(key) || r.removed.contains(key))
     }
 
+    #[cfg(feature = "conformance")]
     fn record_at(&self, id: &str) -> Option<usize> {
         self.records.iter().position(|r| same_id(&r.id, id))
     }
@@ -439,6 +455,7 @@ impl ProposalOwner {
         })
     }
 
+    #[cfg(feature = "conformance")]
     /// `proposed`, a list proposed whole, with every element of `held` that the shares of
     /// `receiver` left out kept after it, unless the proposal holds its key (section
     /// 19.3).
@@ -692,6 +709,7 @@ impl ProposalOwner {
             receiver: receiver.name.clone(),
             proposal_id,
             id: reference.id,
+            #[cfg(feature = "conformance")]
             version: reference.version,
             value_bytes,
             message: Some(message.to_vec()),
@@ -777,6 +795,7 @@ impl ProposalOwner {
             .map(|e| (code_of(&e), field_of(&e).map(str::to_owned)))
     }
 
+    #[cfg(feature = "conformance")]
     /// The decoded value of `field` of an open proposal, read with its entry's schema and
     /// resolved against the reader schema, or `None` when the device cannot show it.
     fn show(&self, record: &OwnRecord, field: &Entry) -> Option<Value> {
@@ -806,6 +825,7 @@ impl ProposalOwner {
         Some(value)
     }
 
+    #[cfg(feature = "conformance")]
     /// Its user answers an open proposal (sections 15.1 and 15.2).
     ///
     /// # Errors
@@ -947,6 +967,7 @@ impl ProposalOwner {
         })
     }
 
+    #[cfg(feature = "conformance")]
     /// The list of extensions `list` with the field of `part` set within its extension,
     /// encoded again with the device's own schema of the type (section 20.3); `None` where
     /// it is no list.
@@ -1001,6 +1022,7 @@ impl ProposalOwner {
         Ok(Some(Value::Array(out)))
     }
 
+    #[cfg(feature = "conformance")]
     /// An answer of a sibling comes into the app's records; `ACCEPTED` stands.
     pub(crate) fn answered(&mut self, answer: ProposalAnswer) {
         self.open
@@ -1019,6 +1041,7 @@ impl ProposalOwner {
         }
     }
 
+    #[cfg(feature = "conformance")]
     /// Its user stops the proposals of a receiver (section 18.4).
     pub(crate) fn stop(&mut self, stop: Stop) {
         self.stops.push(stop.clone());
@@ -1031,6 +1054,7 @@ impl ProposalOwner {
         });
     }
 
+    #[cfg(feature = "conformance")]
     /// The record is deleted (`delete`), no longer shared with a receiver (`unshare`), or
     /// shared again (section 15.4).
     pub(crate) fn change(&mut self, id: &str, action: &str, receiver: Option<&str>) {
@@ -1080,6 +1104,7 @@ fn field_of(e: &Error) -> Option<&str> {
     }
 }
 
+#[cfg(feature = "conformance")]
 /// Whether `bytes` are the datum `value` of `schema`: the same bytes, or bytes that read
 /// as the same value, as the entries of a map may be written in any order.
 fn same_datum(schema: &Schema, value: &Value, bytes: &[u8]) -> Result<bool, Error> {
@@ -1092,6 +1117,7 @@ fn same_datum(schema: &Schema, value: &Value, bytes: &[u8]) -> Result<bool, Erro
             .is_ok_and(|read| same_value(&read, value)))
 }
 
+#[cfg(feature = "conformance")]
 /// Whether `bytes` are the element part of `element` under `items` (see [`same_datum`]).
 fn same_element_part(items: &Schema, element: Option<&Value>, bytes: &[u8]) -> Result<bool, Error> {
     let written =
@@ -1104,6 +1130,7 @@ fn same_element_part(items: &Schema, element: Option<&Value>, bytes: &[u8]) -> R
         }))
 }
 
+#[cfg(feature = "conformance")]
 /// A record of the owner that a proposer holds.
 #[derive(Debug, Clone)]
 pub(crate) struct HeldOwnerRecord {
@@ -1123,6 +1150,7 @@ pub(crate) struct HeldOwnerRecord {
     pub(crate) deleted: bool,
 }
 
+#[cfg(feature = "conformance")]
 /// A proposal that a proposer sent.
 #[derive(Debug, Clone)]
 struct SentProposal {
@@ -1137,6 +1165,7 @@ struct SentProposal {
     days_since_sent: i64,
 }
 
+#[cfg(feature = "conformance")]
 /// A block of new proposals for a record, after an error (section 16.3).
 #[derive(Debug, Clone)]
 struct Block {
@@ -1145,6 +1174,7 @@ struct Block {
     value: Option<Vec<u8>>,
 }
 
+#[cfg(feature = "conformance")]
 /// What a proposer knows of a key of the owner: the revision of its manifest and the
 /// types for which it takes proposals.
 #[derive(Debug, Clone, Default)]
@@ -1155,6 +1185,7 @@ pub(crate) struct OwnerManifest {
     pub(crate) proposals: BTreeSet<String>,
 }
 
+#[cfg(feature = "conformance")]
 /// One installation of a receiver that proposes changes of the records of one owner
 /// (sections 13.1, 14.2 and 16).
 pub(crate) struct ProposalProposer {
@@ -1169,6 +1200,7 @@ pub(crate) struct ProposalProposer {
     blocks: HashMap<String, Block>,
 }
 
+#[cfg(feature = "conformance")]
 impl ProposalProposer {
     /// A proposer with the signing key `seed`, the keys of the `owner`, their manifests,
     /// the owner's records it holds, the proposal ids it takes in turn, and `schemas`,
@@ -1641,7 +1673,7 @@ impl ProposalProposer {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "conformance"))]
 mod tests {
     use super::*;
     use crate::schemas::axt_schema_text;

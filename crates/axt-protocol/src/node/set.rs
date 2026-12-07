@@ -66,7 +66,11 @@ fn recoded(bytes: &[u8], from: Option<&Schema>, to: &Schema) -> Option<Vec<u8>> 
 /// The record that the state `held` of a record of the set holds, as `reader` reads it,
 /// or as the type it was last written with; `None` for a record held incompletely or
 /// whose schemas the device does not hold.
-fn record_value(held: &Held, device: &Device, reader: Option<&TypeDescription>) -> Option<Value> {
+pub(super) fn record_value(
+    held: &Held,
+    device: &Device,
+    reader: Option<&TypeDescription>,
+) -> Option<Value> {
     let base_print = written_with(held);
     let base = Schema::parse(&device.schema(&base_print)?).ok()?;
     let mut writers: BTreeMap<SchemaPrint, Schema> = BTreeMap::new();

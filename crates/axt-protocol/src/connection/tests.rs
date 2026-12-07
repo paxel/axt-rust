@@ -13,6 +13,8 @@ use crate::node::tests::{
 };
 use crate::node::{OutgoingRecord, RecordChangeKind};
 
+mod proposals;
+
 const ID: &str = "3f2c8a5e-9b1d-4c7e-8a6f-2d4b5c6e7f80";
 
 /// Times short enough for a test. The idle wait is as long as the tests' own waits: on a

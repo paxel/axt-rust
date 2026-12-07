@@ -1,24 +1,18 @@
 //! Proposals of single elements: element parts and parts within an extension (AXT
 //! `spec/shares.md`, sections 19.3 and 20; `spec/sync.md`, sections 25.1, 25.2 and 25.9).
 
-#[cfg(feature = "conformance")]
 use std::collections::{BTreeSet, HashSet};
 
-#[cfg(feature = "conformance")]
 use crate::device_sets::Key;
-#[cfg(feature = "conformance")]
 use crate::error::{Error, ErrorCode};
-#[cfg(feature = "conformance")]
 use crate::links::shared_relations;
 use crate::links::{extensions_problem, relations_problem};
 use crate::records::ElementKey;
-#[cfg(feature = "conformance")]
 use crate::schema::Schema;
 use crate::value::Value;
 
 /// The name of an entry that is a part: the list, the key text of the element, and for
 /// a part within an extension the field's name.
-#[cfg(feature = "conformance")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PartName {
     /// The list's field.
@@ -34,7 +28,6 @@ pub(crate) struct PartName {
 /// # Errors
 ///
 /// `INVALID_MESSAGE` for a name with a `/` that is no part.
-#[cfg(feature = "conformance")]
 pub(crate) fn part_name(name: &str) -> Result<Option<PartName>, Error> {
     let segments: Vec<&str> = name.split('/').collect();
     match segments.as_slice() {
@@ -70,14 +63,12 @@ pub(crate) fn key_text(key: ElementKey, element: &Value) -> String {
 }
 
 /// The element of `list` whose key text is `text`, or `None`.
-#[cfg(feature = "conformance")]
 pub(crate) fn element_of<'a>(key: ElementKey, list: &'a [Value], text: &str) -> Option<&'a Value> {
     list.iter().find(|e| key_text(key, e) == text)
 }
 
 /// Whether `element` of a list keyed by `key` goes to a receiver whose shares leave out
 /// the links (shares.md, section 19.1).
-#[cfg(feature = "conformance")]
 pub(crate) fn goes_without_links(
     key: ElementKey,
     element: &Value,
@@ -94,7 +85,6 @@ pub(crate) fn goes_without_links(
 /// # Errors
 ///
 /// `UNDECODABLE` for bytes that are neither.
-#[cfg(feature = "conformance")]
 pub(crate) fn decode_element_part(items: &Schema, bytes: &[u8]) -> Result<Option<Value>, Error> {
     let undecodable = |why: String| Error::axt(ErrorCode::Undecodable, why);
     match bytes.split_first() {

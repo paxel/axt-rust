@@ -29,7 +29,6 @@ mod live_session;
 mod local;
 mod manifest;
 mod node;
-#[cfg(feature = "conformance")]
 mod proposals;
 mod qr;
 mod record_decoder;
@@ -63,8 +62,9 @@ pub use error::{Error, ErrorCode};
 pub use file_reader::{FileRecordResult, RecordResult};
 pub use keys::{EncryptionSeed, SigningSeed};
 pub use node::{
-    AxtNode, Clock, FilePreview, FileResult, Link, NodeConfig, OutgoingRecord, RecordAddress,
-    RecordChange, RecordChangeKind, Store, new_record_id,
+    AnswerOf, AxtNode, Clock, FilePreview, FileResult, Link, MayPropose, NodeConfig, OnProposal,
+    OutgoingRecord, Proposal, ProposalHandlers, ProposedField, RecordAddress, RecordChange,
+    RecordChangeKind, Store, new_record_id,
 };
 pub use qr::{QrLocal, QrPayload, QrRelay};
 pub use records::{DeleteWithLocalChanges, LocalChanges, Outcome, RecordPolicy};

@@ -96,16 +96,12 @@ pub(crate) const SHARES_PROPOSAL_FIELDS: usize = 4096;
 /// `shares.proposal_field_name`: the most bytes of a field name in a `PROPOSAL`.
 pub(crate) const SHARES_PROPOSAL_FIELD_NAME: usize = 512;
 /// `shares.proposal_value_bytes`: the most value bytes of one `PROPOSAL`.
-#[cfg(feature = "conformance")]
 pub(crate) const SHARES_PROPOSAL_VALUE_BYTES: usize = 65_536;
 /// `shares.open_value_bytes`: the most value bytes of the open proposals of one proposer.
-#[cfg(feature = "conformance")]
 pub(crate) const SHARES_OPEN_VALUE_BYTES: usize = 1_048_576;
 /// `shares.open_per_record`: the most open proposals of one proposer for one record.
-#[cfg(feature = "conformance")]
 pub(crate) const SHARES_OPEN_PER_RECORD: usize = 16;
 /// `shares.open`: the most open proposals of one proposer in all.
-#[cfg(feature = "conformance")]
 pub(crate) const SHARES_OPEN: usize = 256;
 /// `fields.depth`: the deepest typed fields nest.
 pub(crate) const FIELDS_DEPTH: usize = 64;
