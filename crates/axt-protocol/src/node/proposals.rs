@@ -359,7 +359,8 @@ impl<S: Store> AxtNode<S> {
 
     /// The open proposals of other apps for the app's records, which its user answers
     /// with [`AxtNode::answer_proposal`] (`spec/shares.md`, section 15.1): those taken in
-    /// live connections, and those a device of the app's set took and forwarded. The node
+    /// live connections, and those a device of the app's set took and forwarded, of a
+    /// sender the app knows. The node
     /// asks `handlers` about each: one whose answer the app's records hold, one whose
     /// record is no longer there, and one whose sender may no longer propose for it are
     /// dropped without a reply (section 15.4), and one whose key the proposer removed.
@@ -378,9 +379,14 @@ impl<S: Store> AxtNode<S> {
                     continue;
                 };
                 let signer = envelope.sender;
+                // A key the proposer removed drops the proposal (section 17.1); one of
+                // a sender the node does not know yet waits.
+                if receiver.state_of(&signer) == KeyState::Removed {
+                    device.drop_proposal(&signer, &proposal_id);
+                    continue;
+                }
                 let known = receiver.current_sender_of(&signer).cloned();
                 let (Some(known), Some(rec)) = (known, envelope.record) else {
-                    device.drop_proposal(&signer, &proposal_id);
                     continue;
                 };
                 if let Some(answer) = (handlers.answer_of)(store, &known.name, &proposal_id) {
@@ -426,7 +432,9 @@ impl<S: Store> AxtNode<S> {
     /// proposer removed. To accept, it makes every proposed value a change of its user of
     /// the record, each proposed field stamped, and gives the record's new value; to
     /// decline it gives `None`. The app keeps the answer in its own records, which
-    /// `handlers` give back.
+    /// `handlers` give back, before it releases the node: a repeat of the proposal that
+    /// the node processes after the answer gets the reply again only if `answer_of` gives
+    /// it (section 13.4).
     ///
     /// # Errors
     ///
@@ -463,12 +471,18 @@ impl<S: Store> AxtNode<S> {
         }
         let id = proposal.id.clone();
         let (value, to) = self.device_step(|store, device, readers| {
+            let receiver = load_receiver(store)?;
             let signer = device
                 .kept_proposals()
                 .into_iter()
                 .filter_map(|(raw, _)| proposal_parts(&raw))
                 .map(|(envelope, pid, _)| (envelope.sender, pid))
-                .find(|(_, pid)| pid == proposal_id)
+                .find(|(signer, pid)| {
+                    pid == proposal_id
+                        && receiver
+                            .current_sender_of(signer)
+                            .is_some_and(|k| k.name == sender)
+                })
                 .map(|(signer, _)| signer)
                 .ok_or_else(cannot)?;
             let (made, sent) = device

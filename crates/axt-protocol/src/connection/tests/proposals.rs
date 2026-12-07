@@ -100,6 +100,11 @@ fn connect(
 /// A `PROPOSAL` of "node a" to "node b" for the memo `ID` at version 1, whose `text`
 /// becomes `text`.
 fn proposal(text: &str) -> Vec<u8> {
+    proposal_for(ID, PROPOSAL_ID, text)
+}
+
+/// As [`proposal`], for the record `id` under the proposal id `proposal_id`.
+fn proposal_for(id: &str, proposal_id: &str, text: &str) -> Vec<u8> {
     let a = TestKey::named("node a");
     let b = TestKey::named("node b").public;
     let memo = memo();
@@ -113,7 +118,7 @@ fn proposal(text: &str) -> Vec<u8> {
     let datum = schema
         .datum_of_json(&json!({
             "to": hex(&b),
-            "proposal_id": PROPOSAL_ID,
+            "proposal_id": proposal_id,
             "fields": [{"name": "text", "schema": hex(&memo.fingerprint().0), "value": hex(&value)}],
         }))
         .unwrap();
@@ -121,7 +126,7 @@ fn proposal(text: &str) -> Vec<u8> {
         kind: Kind::Proposal,
         sender: a.public,
         record: Some(RecordRef {
-            id: ID.into(),
+            id: id.into(),
             version: 1,
         }),
         body: schema.encode_single_object(&datum).unwrap(),
@@ -232,24 +237,38 @@ fn a_proposal_is_shown_accepted_and_replied_to_at_once() {
     assert_eq!(shown.fields[0].value, Some(Value::String("eggs".into())));
     assert!(shown.showable());
 
-    // A repeat of the open proposal changes nothing and gets nothing.
+    // A repeat of the open proposal changes nothing and gets nothing. A proposal for a
+    // record the owner does not hold comes after it, and its PROPOSALS_NOT_TAKEN tells
+    // that the repeat is processed: B takes the messages in order.
     send_raw(&to_b, proposal("eggs"));
-    std::thread::sleep(Duration::from_millis(300));
+    send_raw(
+        &to_b,
+        proposal_for(
+            "7d1e2f3a-4b5c-4d6e-8f7a-9b0c1d2e3f4a",
+            "1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f",
+            "eggs",
+        ),
+    );
+    let code = wait_for(&to_b, |e| match e {
+        ConnectionEvent::ErrorReceived { code } => Some(code.clone()),
+        _ => None,
+    });
+    assert_eq!(code, "PROPOSALS_NOT_TAKEN");
     let listed = b.lock().unwrap().proposals(&app.handlers()).unwrap();
     assert_eq!(listed, vec![shown.clone()]);
 
-    let value = b
-        .lock()
-        .unwrap()
+    // The app keeps its answer in its own records before it releases the node.
+    let mut owner = b.lock().unwrap();
+    let value = owner
         .answer_proposal(&app.handlers(), &a_name(), PROPOSAL_ID, true)
         .unwrap();
-    assert_eq!(value, Some(memo_value("eggs", "two")));
-    // The app keeps its answer in its own records.
     *app.answer.lock().unwrap() = Some(true);
+    drop(owner);
+    assert_eq!(value, Some(memo_value("eggs", "two")));
     let replies = wait_got(&to_b, Kind::ProposalReply);
     assert_eq!(replies.len(), 1);
     assert_eq!(answer_of(&replies[0]), "ACCEPTED");
-    assert!(got_of(&to_b, Kind::Error).is_empty());
+    assert_eq!(got_of(&to_b, Kind::Error).len(), 1);
     assert!(got_of(&to_b, Kind::Ack).is_empty());
     // The answered proposal is no longer open.
     assert!(
