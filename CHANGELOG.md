@@ -16,6 +16,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `AxtNode::listen` and `AxtNode::connect` take a new last parameter, an optional set of `ProposalHandlers`; pass `None` to take no proposals ([axtrs-35](https://github.com/paxel/axt-rust/issues/42)).
 - `AxtNode::change_received` also changes a list merged per element (relations, extensions) of a received record, which it used to leave as the sender sent it: the other devices of the set get only the order and the elements that differ from the sender's, so the sender's later changes of other elements still show ([axtrs-33](https://github.com/paxel/axt-rust/issues/39)).
 
+### Security
+
+- serde_json 1.0.157, which fixes RUSTSEC-2026-0649 (a `RawValue` read from a map skipped JSON validation) and RUSTSEC-2026-0650 (untrusted JSON could overflow the stack).
+
 ---
 
 Historical changes have been moved to [OLDER_CHANGES.md](OLDER_CHANGES.md).
