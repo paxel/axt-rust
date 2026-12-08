@@ -234,6 +234,36 @@ fn pet() -> Pet {
     }
 }
 
+fn place() -> Place {
+    Place {
+        name: "Tierarztpraxis am Park".into(),
+        address: Some(PlaceAddress {
+            street: "Parkstraße 1".into(),
+            postal_code: "10115".into(),
+            locality: "Berlin".into(),
+            region: String::new(),
+            country: "DE".into(),
+        }),
+        phones: vec![PlacePhone {
+            label: "work".into(),
+            number: "+49301234567".into(),
+        }],
+        emails: vec![PlaceEmail {
+            label: "work".into(),
+            address: "praxis@example.org".into(),
+        }],
+        website: "https://example.org".into(),
+        position: Some(PlacePosition {
+            latitude: 52.5163,
+            longitude: 13.3777,
+        }),
+        geo: "geo:52.5163,13.3777".into(),
+        notes: String::new(),
+        relations: relations(),
+        extensions: extensions(),
+    }
+}
+
 fn task() -> Task {
     Task {
         title: "Vaccinate".into(),
@@ -305,6 +335,7 @@ fn every_example_type_goes_to_its_value_and_back() {
     round_trips(note(), Note::description);
     round_trips(person(), Person::description);
     round_trips(pet(), Pet::description);
+    round_trips(place(), Place::description);
     round_trips(task(), Task::description);
 }
 
@@ -318,6 +349,7 @@ fn every_description_is_valid_and_of_its_type() {
         (Note::description(), "Note"),
         (Person::description(), "Person"),
         (Pet::description(), "Pet"),
+        (Place::description(), "Place"),
         (Task::description(), "Task"),
     ] {
         assert_eq!(
@@ -338,6 +370,40 @@ fn the_check_of_a_received_record_sees_the_rules_of_relations() {
         .unwrap();
     let e = decode_record(description.schema(), None, &body, true).unwrap_err();
     assert_eq!(e.code(), Some(ErrorCode::ValueInvalid));
+}
+
+#[test]
+fn the_check_of_a_received_place_sees_its_position_and_geo() {
+    let description = Place::description().unwrap();
+    let check = |place: Place| {
+        let body = description
+            .schema()
+            .encode_single_object(&place.into())
+            .unwrap();
+        decode_record(description.schema(), None, &body, true)
+    };
+    let mut north = place();
+    north.position = Some(PlacePosition {
+        latitude: 90.5,
+        longitude: 0.0,
+    });
+    let mut east = place();
+    east.position = Some(PlacePosition {
+        latitude: 0.0,
+        longitude: 180.5,
+    });
+    let mut geo = place();
+    geo.geo = "52.5163,13.3777".into();
+    for place in [north, east, geo] {
+        let e = check(place).unwrap_err();
+        assert_eq!(e.code(), Some(ErrorCode::ValueInvalid));
+    }
+    let mut edge = place();
+    edge.position = Some(PlacePosition {
+        latitude: -90.0,
+        longitude: 180.0,
+    });
+    check(edge).unwrap();
 }
 
 fn hash_of(value: &impl Hash) -> u64 {
@@ -370,6 +436,9 @@ fn every_type_compares_hashes_shows_and_copies_itself() {
     let m = measurement();
     assert_eq!(m.clone(), m);
     assert_eq!(format!("{:?}", m.clone()), format!("{m:?}"));
+    let p = place();
+    assert_eq!(p.clone(), p);
+    assert_eq!(format!("{:?}", p.clone()), format!("{p:?}"));
 }
 
 #[test]
@@ -503,6 +572,11 @@ fn a_value_that_is_not_of_the_type_is_no_struct() {
     };
     fields[3].1 = Value::String(String::new());
     invalid::<Document>(Value::Record(fields));
+    let Value::Record(mut fields) = Value::from(place()) else {
+        panic!("a place is a record");
+    };
+    fields[5].1 = Value::Int(1);
+    invalid::<Place>(Value::Record(fields));
 }
 
 #[test]
