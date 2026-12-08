@@ -15,11 +15,11 @@
 The Rust library of [AXT](https://github.com/paxel/axt) (Avro eXchange Transfer), the open
 standard that lets small, independent apps exchange typed records with each other.
 
-Status: published on crates.io; conforms to AXT 0.4.0.
+Status: published on crates.io; conforms to AXT 0.5.1.
 
 ## Conformance
 
-`axt-protocol` is being built to conform to **AXT 0.4.0**: the categories every library must
+`axt-protocol` is being built to conform to **AXT 0.5.1**: the categories every library must
 implement (`encoding`, `types`, `time`, `records`, `manifest`, `keys`, `protocol`, `shares`,
 `bricks`) and the transport `file`.
 
@@ -36,7 +36,7 @@ implement (`encoding`, `types`, `time`, `records`, `manifest`, `keys`, `protocol
 `axt-protocol-generate <description.json...> -o <file.rs>` writes a Rust struct for the type of
 each description, in the JSON form of `spec/fields.md`, section 10.3; it converts to and from
 the library's `Value` (`From`/`TryFrom`) and carries its description as `DESCRIPTION`. The
-generated code depends on `axt-protocol` alone. The nine example types of AXT 0.4.0 ship
+generated code depends on `axt-protocol` alone. The nine example types of AXT 0.5.1 ship
 generated in `axt_protocol::examples`.
 
 ## Platforms

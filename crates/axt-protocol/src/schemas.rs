@@ -1,5 +1,5 @@
 //! The schemas of the specification that the library reads and writes, as the AXT
-//! 0.4.0 release publishes them in `types/axt/` (CC0 1.0).
+//! 0.5.1 release publishes them in `types/axt/` (CC0 1.0).
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
