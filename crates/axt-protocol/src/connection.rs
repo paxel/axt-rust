@@ -52,7 +52,7 @@ use crate::local::{self, Role, Session};
 use crate::node::{
     AxtNode, OutgoingRecord, ProposalHandlers, RecordChange, Store, new_record_id, own_chain,
 };
-use crate::qr::{QrLocal, QrPayload};
+use crate::qr::{QrLocal, QrPayload, is_loopback};
 use crate::records::Outcome;
 use crate::signing::{short_fingerprint, verify_live_message};
 use crate::tls;
@@ -187,6 +187,10 @@ struct JoinCode {
 /// The times of a connection: those of the specification, shorter in tests.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Timing {
+    /// Whether a loopback address counts as one of the local network: only in the
+    /// crate's tests, which have no other address; never in the times of the
+    /// specification.
+    pub(crate) lan_loopback: bool,
     pub(crate) open: Duration,
     pub(crate) manifest: Duration,
     pub(crate) ping: Duration,
@@ -198,6 +202,7 @@ pub(crate) struct Timing {
 impl Timing {
     /// The times of `types/axt/limits.json`.
     const SPEC: Self = Self {
+        lan_loopback: false,
         open: Duration::from_secs(TRANSPORTS_OPEN_WAIT),
         manifest: Duration::from_secs(PROTOCOL_MANIFEST_WAIT),
         ping: Duration::from_secs(TRANSPORTS_PING_INTERVAL),
@@ -306,9 +311,11 @@ impl<S: Store + Send + 'static> AxtNode<S> {
     ///
     /// # Errors
     ///
-    /// When the address cannot be bound or the certificate cannot be made; with `join`,
-    /// `InvalidInput` for an address that is no single address of the device, such as
-    /// `0.0.0.0`, which the code cannot show; an error of the kind `Other` holding
+    /// When the address cannot be bound or the certificate cannot be made; `InvalidInput`
+    /// for a loopback address, which would make the app's code a same-phone text (use
+    /// [`AxtNode::listen_same_phone`] for an app on the same phone), and with `join` for an
+    /// address that is no single address of the device, such as `0.0.0.0`, which the code
+    /// cannot show; an error of the kind `Other` holding
     /// `NOT_ACCEPTED` while a `DEVICE_JOIN` of the app's key is not completed (see
     /// [`AxtNode::connect`]), and `DEVICE_REJECTED` once the app's key is removed from its
     /// set (see [`AxtNode::is_removed`]).
@@ -331,6 +338,12 @@ impl<S: Store + Send + 'static> AxtNode<S> {
         timing: Timing,
     ) -> io::Result<Listener<S>> {
         let mut listener = Self::bound(node, address, timing)?;
+        if !timing.lan_loopback && is_loopback(&listener.local_addr()?.ip()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a loopback address makes a same-phone text: AxtNode::listen_same_phone listens for an app on the same phone",
+            ));
+        }
         if !join {
             return Ok(listener);
         }

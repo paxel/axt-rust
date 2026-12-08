@@ -99,8 +99,9 @@ fn connect(
     app: &App,
     first: bool,
 ) -> (Connection<MemoryStore>, Connection<MemoryStore>) {
-    // The public entry point, with the times of the specification on B's side.
-    let listener = AxtNode::listen(b, "127.0.0.1:0", false, Some(app.handlers())).unwrap();
+    // A public entry point, with the times of the specification on B's side; the tests
+    // have only loopback, on which AxtNode::listen does not listen.
+    let listener = AxtNode::listen_same_phone(b, Some(app.handlers())).unwrap();
     let address = listener.local_addr().unwrap();
     let b_key = TestKey::named("node b").public;
     let to_b =
@@ -217,7 +218,7 @@ fn a_name() -> String {
 #[test]
 fn without_handlers_a_proposal_gets_proposals_not_taken_and_no_ack() {
     let (b, a) = owner_and_proposer();
-    let listener = AxtNode::listen(&b, "127.0.0.1:0", false, None).unwrap();
+    let listener = AxtNode::listen_same_phone(&b, None).unwrap();
     let address = listener.local_addr().unwrap();
     let b_key = TestKey::named("node b").public;
     let to_b =

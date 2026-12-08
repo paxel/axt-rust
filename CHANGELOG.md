@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 - Conforms to AXT 0.5.1, in which two apps on the same phone connect over loopback; `AXT_VERSION` is `"0.5.1"` ([axtrs-38](https://github.com/paxel/axt-rust/issues/47)).
+- `AxtNode::listen` refuses a loopback address with `InvalidInput`, since a code with one is a same-phone text; `AxtNode::listen_same_phone` listens for an app on the same phone ([axtrs-39](https://github.com/paxel/axt-rust/issues/48)).
 
 ---
 

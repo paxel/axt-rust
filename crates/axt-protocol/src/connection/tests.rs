@@ -21,6 +21,7 @@ const ID: &str = "3f2c8a5e-9b1d-4c7e-8a6f-2d4b5c6e7f80";
 /// busy machine the PING frames of a live connection can come later than a short one, and
 /// the connection would close while a test still waits for what it carries.
 const FAST: Timing = Timing {
+    lan_loopback: true,
     open: Duration::from_secs(5),
     manifest: Duration::from_secs(5),
     ping: Duration::from_millis(100),
@@ -1904,4 +1905,23 @@ fn an_app_listens_for_another_app_on_the_same_phone() {
     assert!(other.same_phone_code().is_none());
     let again = AxtNode::listen_same_phone_with(&b, FAST).unwrap();
     assert_ne!(again.local_addr().unwrap().port(), at.port());
+}
+
+#[test]
+fn listen_takes_no_loopback_address() {
+    let (_, b) = nodes();
+    for address in ["127.0.0.1:0", "127.0.0.2:0", "[::1]:0"] {
+        let Err(e) = AxtNode::listen(&b, address, false, None) else {
+            panic!("{address} taken");
+        };
+        // An address the system cannot bind, such as ::1 without IPv6, fails as it did.
+        if e.kind() != io::ErrorKind::AddrNotAvailable {
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{address}");
+            assert!(e.to_string().contains("listen_same_phone"), "{e}");
+        }
+    }
+    let Err(e) = AxtNode::listen(&b, "127.0.0.1:0", true, None) else {
+        panic!("a join code on loopback");
+    };
+    assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
 }
