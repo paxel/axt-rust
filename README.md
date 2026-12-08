@@ -39,6 +39,27 @@ the library's `Value` (`From`/`TryFrom`) and carries its description as `DESCRIP
 generated code depends on `axt-protocol` alone. The nine example types of AXT 0.5.1 ship
 generated in `axt_protocol::examples`.
 
+## Two apps on one phone
+
+A phone cannot scan its own screen. `AxtNode::listen_same_phone` listens on `127.0.0.1` alone,
+and `Listener::same_phone_code` gives the `AXT:` text the app hands to the other app as an
+`axt:` link. The app that gets it calls `AxtNode::connect` with it: the library connects to the
+loopback addresses of the text only, asks the user about a key it does not know through
+`ConnectionEvent::KeyUnknown` (trust on first use), and refuses a same-phone text with `join`,
+since a device joins a set by a code scanned in person. Some rules are the app's to keep
+(`spec/transports.md` of AXT, sections 3.4 and 4.8):
+
+- **Choose the app.** Several apps can be registered for the scheme `axt`. Hand the text to the
+  app the user picks, through the system's chooser or the app's own list of the apps registered
+  for `axt`, and to that app alone; never to the app itself. Every app that gets the text can
+  connect while the app listens.
+- **Every exchange anew.** Listen only while the user asks to exchange, and start each exchange
+  with a new listener and a new text; the port is never fixed.
+- **Android.** The listening app keeps running as a foreground service while it listens, so
+  that the system does not stop it while the other app is in front.
+- **iOS.** Apps in the background are suspended and cannot listen; exchange through the file and
+  the share sheet instead.
+
 ## Platforms
 
 Native only: Linux, macOS, Windows, Android and iOS.
