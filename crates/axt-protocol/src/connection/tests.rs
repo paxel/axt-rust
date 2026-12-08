@@ -1873,3 +1873,35 @@ fn the_chain_messages_of_a_known_sender_reach_the_sibling_also_of_a_removed_key(
     to_a.close();
     closed(&to_a);
 }
+
+#[test]
+fn an_app_listens_for_another_app_on_the_same_phone() {
+    let (a, b) = nodes();
+    let listener = AxtNode::listen_same_phone_with(&b, FAST).unwrap();
+    let at = listener.local_addr().unwrap();
+    assert_eq!(at.ip(), std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    assert!(listener.join_code().is_none());
+    let b_key = TestKey::named("node b").public;
+    let text = listener.same_phone_code().unwrap();
+    let payload = crate::QrPayload::parse(text).unwrap();
+    assert_eq!(payload, code(b_key, at));
+    assert!(payload.is_same_phone());
+
+    // The other app connects with the text, and the server meets its key from its HELLO.
+    let to_b = AxtNode::connect_with(&a, &payload, callbacks(&Got::default()), FAST).unwrap();
+    let from_a = listener.accept(callbacks(&Got::default())).unwrap();
+    let a_key = TestKey::named("node a").public;
+    let key = wait_for(&from_a, |e| match e {
+        ConnectionEvent::KeyUnknown { key, .. } => Some(*key),
+        _ => None,
+    });
+    assert_eq!(key, a_key);
+    to_b.close();
+    closed(&to_b);
+
+    // A listener of listen has no same-phone text, and every listener a new port.
+    let other = AxtNode::listen_with(&b, "127.0.0.1:0", false, FAST).unwrap();
+    assert!(other.same_phone_code().is_none());
+    let again = AxtNode::listen_same_phone_with(&b, FAST).unwrap();
+    assert_ne!(again.local_addr().unwrap().port(), at.port());
+}

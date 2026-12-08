@@ -32,7 +32,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -216,6 +216,8 @@ pub struct Listener<S: Store> {
     timing: Timing,
     /// The text of the join code it shows, and the code's state.
     join: Option<(String, Arc<Mutex<JoinCode>>)>,
+    /// The same-phone text of [`AxtNode::listen_same_phone`].
+    same_phone: Option<String>,
     /// The handlers of the proposals of other apps that its connections take.
     proposals: Option<ProposalHandlers<S>>,
 }
@@ -249,6 +251,13 @@ impl<S: Store + Send + 'static> Listener<S> {
     /// show while its user adds a device; `None` without `join`.
     pub fn join_code(&self) -> Option<&str> {
         self.join.as_ref().map(|(text, _)| text.as_str())
+    }
+
+    /// The same-phone text of [`AxtNode::listen_same_phone`], for the app to hand to the
+    /// other app on the same phone as an `axt:` link (`spec/transports.md`, section 3.4);
+    /// `None` for a listener of [`AxtNode::listen`].
+    pub fn same_phone_code(&self) -> Option<&str> {
+        self.same_phone.as_deref()
     }
 
     /// Waits for the next client and gives its connection, whose records go to
@@ -321,22 +330,7 @@ impl<S: Store + Send + 'static> AxtNode<S> {
         join: bool,
         timing: Timing,
     ) -> io::Result<Listener<S>> {
-        {
-            let node = lock(node);
-            node.not_removed()
-                .and_then(|()| node.unfinished_join(None))
-                .map_err(io::Error::other)?;
-        }
-        let (tls, certificate) = tls::server_config()?;
-        let mut listener = Listener {
-            node: Arc::clone(node),
-            tcp: TcpListener::bind(address)?,
-            tls,
-            certificate,
-            timing,
-            join: None,
-            proposals: None,
-        };
+        let mut listener = Self::bound(node, address, timing)?;
         if !join {
             return Ok(listener);
         }
@@ -364,6 +358,82 @@ impl<S: Store + Send + 'static> AxtNode<S> {
         };
         listener.join = Some((text, Arc::new(Mutex::new(shown))));
         Ok(listener)
+    }
+
+    /// Listens for another app on the same phone (`spec/transports.md`, sections 3.4 and
+    /// 4.8): on `127.0.0.1` alone, on a free port, with the TLS certificate of a new P-256
+    /// key. [`Listener::same_phone_code`] gives the same-phone text the app hands to the
+    /// app its user picks, as an `axt:` link: the app's key, `127.0.0.1` and the port, no
+    /// relay, no join. Every exchange starts with a new listener and a new text; nothing is
+    /// announced on the network.
+    ///
+    /// The app hands the text to the app its user picks, through the system's chooser or
+    /// its own list of the apps registered for `axt`, and to that app alone, never to
+    /// itself: every app that gets the text can connect while the app listens. The other
+    /// app's key comes with its `HELLO`: an unknown one is asked of the user through
+    /// [`ConnectionEvent::KeyUnknown`], as for every client.
+    ///
+    /// With `proposals`, its connections take the proposals of other apps for the app's
+    /// records, as [`AxtNode::listen`] says.
+    ///
+    /// # Errors
+    ///
+    /// When the address cannot be bound or the certificate cannot be made; an error of
+    /// the kind `Other` holding `NOT_ACCEPTED` while a `DEVICE_JOIN` of the app's key is
+    /// not completed (see [`AxtNode::connect`]), and `DEVICE_REJECTED` once the app's key
+    /// is removed from its set (see [`AxtNode::is_removed`]).
+    pub fn listen_same_phone(
+        node: &Arc<Mutex<Self>>,
+        proposals: Option<ProposalHandlers<S>>,
+    ) -> io::Result<Listener<S>> {
+        let mut listener = Self::listen_same_phone_with(node, Timing::SPEC)?;
+        listener.proposals = proposals;
+        Ok(listener)
+    }
+
+    /// [`AxtNode::listen_same_phone`] with the times `timing`, without proposals.
+    pub(crate) fn listen_same_phone_with(
+        node: &Arc<Mutex<Self>>,
+        timing: Timing,
+    ) -> io::Result<Listener<S>> {
+        let mut listener = Self::bound(node, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), timing)?;
+        let code = QrPayload {
+            signing_key: lock(node).public_key(),
+            encryption_key: None,
+            local: Some(QrLocal {
+                addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                port: listener.local_addr()?.port(),
+            }),
+            relay: None,
+            join: false,
+        };
+        listener.same_phone = Some(code.to_text().map_err(io::Error::other)?);
+        Ok(listener)
+    }
+
+    /// A listener on `address`, once the node may listen, without a code.
+    fn bound(
+        node: &Arc<Mutex<Self>>,
+        address: impl ToSocketAddrs,
+        timing: Timing,
+    ) -> io::Result<Listener<S>> {
+        {
+            let node = lock(node);
+            node.not_removed()
+                .and_then(|()| node.unfinished_join(None))
+                .map_err(io::Error::other)?;
+        }
+        let (tls, certificate) = tls::server_config()?;
+        Ok(Listener {
+            node: Arc::clone(node),
+            tcp: TcpListener::bind(address)?,
+            tls,
+            certificate,
+            timing,
+            join: None,
+            same_phone: None,
+            proposals: None,
+        })
     }
 
     /// Connects to the app that shows `code` on the local network: it tries the code's
