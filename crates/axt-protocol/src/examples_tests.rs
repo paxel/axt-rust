@@ -372,15 +372,17 @@ fn the_check_of_a_received_record_sees_the_rules_of_relations() {
     assert_eq!(e.code(), Some(ErrorCode::ValueInvalid));
 }
 
+#[cfg(feature = "conformance")]
 #[test]
-fn the_check_of_a_received_place_sees_its_position_and_geo() {
+fn the_checks_of_a_place_see_its_position_and_geo() {
     let description = Place::description().unwrap();
-    let check = |place: Place| {
+    let problem = |place: Place| {
         let body = description
             .schema()
             .encode_single_object(&place.into())
             .unwrap();
-        decode_record(description.schema(), None, &body, true)
+        let value = decode_record(description.schema(), None, &body, true).unwrap();
+        crate::bricks::check_value(description.root(), &value, "", false)
     };
     let mut north = place();
     north.position = Some(PlacePosition {
@@ -394,16 +396,15 @@ fn the_check_of_a_received_place_sees_its_position_and_geo() {
     });
     let mut geo = place();
     geo.geo = "52.5163,13.3777".into();
-    for place in [north, east, geo] {
-        let e = check(place).unwrap_err();
-        assert_eq!(e.code(), Some(ErrorCode::ValueInvalid));
-    }
+    assert_eq!(problem(north).as_deref(), Some("position.latitude"));
+    assert_eq!(problem(east).as_deref(), Some("position.longitude"));
+    assert_eq!(problem(geo).as_deref(), Some("geo"));
     let mut edge = place();
     edge.position = Some(PlacePosition {
         latitude: -90.0,
         longitude: 180.0,
     });
-    check(edge).unwrap();
+    assert_eq!(problem(edge), None);
 }
 
 fn hash_of(value: &impl Hash) -> u64 {
