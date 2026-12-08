@@ -372,9 +372,11 @@ fn add_duration(input: &Map<String, Json>) -> Result<Json, Failure> {
     Ok(accept(json!({"date_time": date_time_json(&sum)})))
 }
 
-/// `parse_qr` (section 5.8): the payload of the text of a QR code.
+/// `parse_qr` (section 5.8): the payload of the text of a QR code, and whether it is a
+/// same-phone text.
 fn parse_qr(input: &Map<String, Json>) -> Result<Json, Failure> {
     let payload = QrPayload::parse(string(input, "text")?)?;
+    let same_phone = payload.is_same_phone();
     let local = payload.local.map_or(Json::Null, |local| {
         let addresses: Vec<String> = local
             .addresses
@@ -396,7 +398,7 @@ fn parse_qr(input: &Map<String, Json>) -> Result<Json, Failure> {
         "local": local,
         "relay": relay,
         "join": payload.join,
-    }})))
+    }, "same_phone": same_phone})))
 }
 
 /// `qr_text` (section 5.8): the text of a payload, its bytes as they are.

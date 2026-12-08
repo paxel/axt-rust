@@ -94,6 +94,18 @@ impl QrPayload {
         Ok(text_of_payload(&payload))
     }
 
+    /// Whether this is a same-phone text (`spec/transports.md`, section 3.4): any address
+    /// of `local` is a loopback address, in `127.0.0.0/8`, `::1`, or an address of
+    /// `127.0.0.0/8` mapped into IPv6. Its content decides, not the way the text arrived:
+    /// its key is not confirmed in person, and a client connects to its loopback addresses
+    /// only.
+    #[must_use]
+    pub fn is_same_phone(&self) -> bool {
+        self.local
+            .as_ref()
+            .is_some_and(|local| local.addresses.iter().any(is_loopback))
+    }
+
     /// Reads the text of a scanned code by every rule of `spec/transports.md`, sections
     /// 3.1 and 3.2: the scheme and the letters in either case, base32 without padding in
     /// the one text each payload has, the length limit before decoding, the payload
@@ -387,6 +399,17 @@ fn base32_decode(text: &str) -> Result<Vec<u8>, Error> {
     Ok(data)
 }
 
+/// Whether `address` is a loopback address of `spec/transports.md`, section 3.4: in
+/// `127.0.0.0/8`, `::1`, or an address of `127.0.0.0/8` mapped into IPv6.
+pub(crate) fn is_loopback(address: &IpAddr) -> bool {
+    match address {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,5 +607,64 @@ mod tests {
         }
         assert_eq!(base32_encode(b"foobar"), "MZXW6YTBOI");
         assert_eq!(base32_decode("mzxw6ytboi").unwrap(), b"foobar");
+    }
+
+    /// The text of `spec/transports.md`, section 7.6.
+    const SAME_PHONE_TEXT: &str = "AXT:AHNJ4VGJVIW3IMSE36MYRHMRHDA4U4LV2TFASCAWR5RVGDSKPXW3OAACAQEH6AAAAEQAAAAAAAAAAAAAAAAAAAAAAAAACAFMVADAAAA";
+
+    #[test]
+    fn reads_the_same_phone_text_of_the_specification() {
+        let payload = QrPayload::parse(SAME_PHONE_TEXT).unwrap();
+        assert_eq!(
+            payload,
+            QrPayload {
+                signing_key: key(SIGNING_KEY),
+                encryption_key: None,
+                local: Some(QrLocal {
+                    addresses: vec![
+                        IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        IpAddr::V6(Ipv6Addr::LOCALHOST)
+                    ],
+                    port: 51734,
+                }),
+                relay: None,
+                join: false,
+            }
+        );
+        assert!(payload.is_same_phone());
+        assert_eq!(payload.to_text().unwrap(), SAME_PHONE_TEXT);
+    }
+
+    #[test]
+    fn a_text_is_a_same_phone_text_when_any_address_is_loopback() {
+        let with = |addresses: Vec<IpAddr>| QrPayload {
+            signing_key: key(SIGNING_KEY),
+            encryption_key: None,
+            local: Some(QrLocal { addresses, port: 1 }),
+            relay: None,
+            join: false,
+        };
+        let lan = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
+        for address in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(127, 255, 0, 9)),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+        ] {
+            assert!(with(vec![address]).is_same_phone(), "{address}");
+            assert!(with(vec![lan, address]).is_same_phone(), "{address}");
+        }
+        for address in [
+            lan,
+            IpAddr::V4(Ipv4Addr::new(128, 0, 0, 1)),
+            IpAddr::V6(Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped()),
+            IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_compatible()),
+        ] {
+            assert!(!with(vec![address]).is_same_phone(), "{address}");
+        }
+        let mut relay_only = with(vec![]);
+        relay_only.local = None;
+        assert!(!relay_only.is_same_phone());
     }
 }

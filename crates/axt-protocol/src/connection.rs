@@ -32,7 +32,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -52,7 +52,7 @@ use crate::local::{self, Role, Session};
 use crate::node::{
     AxtNode, OutgoingRecord, ProposalHandlers, RecordChange, Store, new_record_id, own_chain,
 };
-use crate::qr::{QrLocal, QrPayload};
+use crate::qr::{QrLocal, QrPayload, is_loopback};
 use crate::records::Outcome;
 use crate::signing::{short_fingerprint, verify_live_message};
 use crate::tls;
@@ -187,6 +187,10 @@ struct JoinCode {
 /// The times of a connection: those of the specification, shorter in tests.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Timing {
+    /// Whether a loopback address counts as one of the local network: only in the
+    /// crate's tests, which have no other address; never in the times of the
+    /// specification.
+    pub(crate) lan_loopback: bool,
     pub(crate) open: Duration,
     pub(crate) manifest: Duration,
     pub(crate) ping: Duration,
@@ -198,6 +202,7 @@ pub(crate) struct Timing {
 impl Timing {
     /// The times of `types/axt/limits.json`.
     const SPEC: Self = Self {
+        lan_loopback: false,
         open: Duration::from_secs(TRANSPORTS_OPEN_WAIT),
         manifest: Duration::from_secs(PROTOCOL_MANIFEST_WAIT),
         ping: Duration::from_secs(TRANSPORTS_PING_INTERVAL),
@@ -216,6 +221,8 @@ pub struct Listener<S: Store> {
     timing: Timing,
     /// The text of the join code it shows, and the code's state.
     join: Option<(String, Arc<Mutex<JoinCode>>)>,
+    /// The same-phone text of [`AxtNode::listen_same_phone`].
+    same_phone: Option<String>,
     /// The handlers of the proposals of other apps that its connections take.
     proposals: Option<ProposalHandlers<S>>,
 }
@@ -249,6 +256,13 @@ impl<S: Store + Send + 'static> Listener<S> {
     /// show while its user adds a device; `None` without `join`.
     pub fn join_code(&self) -> Option<&str> {
         self.join.as_ref().map(|(text, _)| text.as_str())
+    }
+
+    /// The same-phone text of [`AxtNode::listen_same_phone`], for the app to hand to the
+    /// other app on the same phone as an `axt:` link (`spec/transports.md`, section 3.4);
+    /// `None` for a listener of [`AxtNode::listen`].
+    pub fn same_phone_code(&self) -> Option<&str> {
+        self.same_phone.as_deref()
     }
 
     /// Waits for the next client and gives its connection, whose records go to
@@ -297,9 +311,11 @@ impl<S: Store + Send + 'static> AxtNode<S> {
     ///
     /// # Errors
     ///
-    /// When the address cannot be bound or the certificate cannot be made; with `join`,
-    /// `InvalidInput` for an address that is no single address of the device, such as
-    /// `0.0.0.0`, which the code cannot show; an error of the kind `Other` holding
+    /// When the address cannot be bound or the certificate cannot be made; `InvalidInput`
+    /// for a loopback address, which would make the app's code a same-phone text (use
+    /// [`AxtNode::listen_same_phone`] for an app on the same phone), and with `join` for an
+    /// address that is no single address of the device, such as `0.0.0.0`, which the code
+    /// cannot show; an error of the kind `Other` holding
     /// `NOT_ACCEPTED` while a `DEVICE_JOIN` of the app's key is not completed (see
     /// [`AxtNode::connect`]), and `DEVICE_REJECTED` once the app's key is removed from its
     /// set (see [`AxtNode::is_removed`]).
@@ -321,22 +337,13 @@ impl<S: Store + Send + 'static> AxtNode<S> {
         join: bool,
         timing: Timing,
     ) -> io::Result<Listener<S>> {
-        {
-            let node = lock(node);
-            node.not_removed()
-                .and_then(|()| node.unfinished_join(None))
-                .map_err(io::Error::other)?;
+        let mut listener = Self::bound(node, address, timing)?;
+        if !timing.lan_loopback && is_loopback(&listener.local_addr()?.ip()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a loopback address makes a same-phone text: AxtNode::listen_same_phone listens for an app on the same phone",
+            ));
         }
-        let (tls, certificate) = tls::server_config()?;
-        let mut listener = Listener {
-            node: Arc::clone(node),
-            tcp: TcpListener::bind(address)?,
-            tls,
-            certificate,
-            timing,
-            join: None,
-            proposals: None,
-        };
         if !join {
             return Ok(listener);
         }
@@ -366,12 +373,96 @@ impl<S: Store + Send + 'static> AxtNode<S> {
         Ok(listener)
     }
 
+    /// Listens for another app on the same phone (`spec/transports.md`, sections 3.4 and
+    /// 4.8): on `127.0.0.1` alone, on a free port, with the TLS certificate of a new P-256
+    /// key. [`Listener::same_phone_code`] gives the same-phone text the app hands to the
+    /// app its user picks, as an `axt:` link: the app's key, `127.0.0.1` and the port, no
+    /// relay, no join. Every exchange starts with a new listener and a new text; nothing is
+    /// announced on the network.
+    ///
+    /// The app hands the text to the app its user picks, through the system's chooser or
+    /// its own list of the apps registered for `axt`, and to that app alone, never to
+    /// itself: every app that gets the text can connect while the app listens. The other
+    /// app's key comes with its `HELLO`: an unknown one is asked of the user through
+    /// [`ConnectionEvent::KeyUnknown`], as for every client.
+    ///
+    /// With `proposals`, its connections take the proposals of other apps for the app's
+    /// records, as [`AxtNode::listen`] says.
+    ///
+    /// # Errors
+    ///
+    /// When the address cannot be bound or the certificate cannot be made; an error of
+    /// the kind `Other` holding `NOT_ACCEPTED` while a `DEVICE_JOIN` of the app's key is
+    /// not completed (see [`AxtNode::connect`]), and `DEVICE_REJECTED` once the app's key
+    /// is removed from its set (see [`AxtNode::is_removed`]).
+    pub fn listen_same_phone(
+        node: &Arc<Mutex<Self>>,
+        proposals: Option<ProposalHandlers<S>>,
+    ) -> io::Result<Listener<S>> {
+        let mut listener = Self::listen_same_phone_with(node, Timing::SPEC)?;
+        listener.proposals = proposals;
+        Ok(listener)
+    }
+
+    /// [`AxtNode::listen_same_phone`] with the times `timing`, without proposals.
+    pub(crate) fn listen_same_phone_with(
+        node: &Arc<Mutex<Self>>,
+        timing: Timing,
+    ) -> io::Result<Listener<S>> {
+        let mut listener = Self::bound(node, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), timing)?;
+        let code = QrPayload {
+            signing_key: lock(node).public_key(),
+            encryption_key: None,
+            local: Some(QrLocal {
+                addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                port: listener.local_addr()?.port(),
+            }),
+            relay: None,
+            join: false,
+        };
+        listener.same_phone = Some(code.to_text().map_err(io::Error::other)?);
+        Ok(listener)
+    }
+
+    /// A listener on `address`, once the node may listen, without a code.
+    fn bound(
+        node: &Arc<Mutex<Self>>,
+        address: impl ToSocketAddrs,
+        timing: Timing,
+    ) -> io::Result<Listener<S>> {
+        {
+            let node = lock(node);
+            node.not_removed()
+                .and_then(|()| node.unfinished_join(None))
+                .map_err(io::Error::other)?;
+        }
+        let (tls, certificate) = tls::server_config()?;
+        Ok(Listener {
+            node: Arc::clone(node),
+            tcp: TcpListener::bind(address)?,
+            tls,
+            certificate,
+            timing,
+            join: None,
+            same_phone: None,
+            proposals: None,
+        })
+    }
+
     /// Connects to the app that shows `code` on the local network: it tries the code's
     /// addresses in their order and keeps the first connection that opens, and closes
     /// unless the other app's `HELLO` carries the code's `signing_key`
     /// (`spec/transports.md`, sections 3.3 and 4.1). The scan of the code confirms that
     /// key: it is accepted without asking the user. The connection's records go to
     /// `callbacks`.
+    ///
+    /// A same-phone text ([`QrPayload::is_same_phone`]), handed over by another app on the
+    /// same phone, is not confirmed in person (`spec/transports.md`, section 3.4): the
+    /// connection tries the loopback addresses of `local` only, in their order, and no
+    /// other address of it; it still closes unless the other app's `HELLO` carries the
+    /// text's `signing_key`, but a key the app does not know yet is met by trust on first
+    /// use, through [`ConnectionEvent::KeyUnknown`], as a first contact (`spec/keys.md`,
+    /// section 3.2). A key the app knows connects without asking.
     ///
     /// A join code makes the app join the set of the device that shows it
     /// (`spec/transports.md`, section 4.7): it sends its `DEVICE_JOIN`, and
@@ -394,7 +485,9 @@ impl<S: Store + Send + 'static> AxtNode<S> {
     ///
     /// # Errors
     ///
-    /// `InvalidInput` for a code without `local`; an error of the kind `Other` holding
+    /// `InvalidInput` for a code without `local`, and for a same-phone text with `join`,
+    /// without opening a connection: a device joins a set by a code scanned in person
+    /// only, which the app tells its user (`spec/transports.md`, section 3.4); an error of the kind `Other` holding
     /// `NOT_ACCEPTED` for a join code while the app is not joining, and while a
     /// `DEVICE_JOIN` of the app's key to another member than the code's is not completed;
     /// `DEVICE_REJECTED` once the app's key is removed from its set (see
@@ -427,6 +520,13 @@ impl<S: Store + Send + 'static> AxtNode<S> {
         callbacks: (Callbacks<S>, Option<ProposalHandlers<S>>),
         timing: Timing,
     ) -> io::Result<Connection<S>> {
+        let same_phone = code.is_same_phone() && !timing.lan_loopback;
+        if same_phone && code.join {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a device joins a set by a code scanned in person, not by a same-phone text",
+            ));
+        }
         let local = code.local.as_ref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -449,10 +549,12 @@ impl<S: Store + Send + 'static> AxtNode<S> {
             addresses: local
                 .addresses
                 .iter()
+                .filter(|ip| !same_phone || is_loopback(ip))
                 .map(|ip| SocketAddr::new(*ip, local.port))
                 .collect(),
             config: tls::client_config()?,
             expected: Some(code.signing_key),
+            scanned: !same_phone,
             join: code.join,
         };
         Ok(Connection::start(
@@ -479,6 +581,9 @@ enum Start {
         addresses: Vec<SocketAddr>,
         config: Arc<ClientConfig>,
         expected: Option<Key>,
+        /// Whether the code was scanned in person, which confirms `expected`; not for a
+        /// same-phone text.
+        scanned: bool,
         /// Whether it joins the set of the code's device.
         join: bool,
     },
@@ -894,7 +999,7 @@ struct Runner<S: Store> {
     /// `MANIFEST` came.
     replies_checked: bool,
     timing: Timing,
-    /// The `signing_key` of the code a client scanned.
+    /// The `signing_key` of the code a client scanned in person, which confirms it.
     expected: Option<Key>,
     /// Whether the user was asked about the other app's key.
     asked: bool,
@@ -958,9 +1063,10 @@ impl<S: Store> Runner<S> {
                 addresses,
                 config,
                 expected,
+                scanned,
                 join,
             } => {
-                self.expected = expected;
+                self.expected = expected.filter(|_| scanned);
                 if let (true, Some(member)) = (join, expected) {
                     self.join = Some(Join::Device {
                         member,

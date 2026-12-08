@@ -127,7 +127,7 @@ fn closed(connection: &Connection<AppStore>) {
 #[test]
 fn the_node_as_server_resumes_no_session_a_client_offers() {
     let node = node();
-    let listener = AxtNode::listen(&node, "127.0.0.1:0", false, None).unwrap();
+    let listener = AxtNode::listen_same_phone(&node, None).unwrap();
     let port = listener.local_addr().unwrap().port().to_string();
     let Some(child) = peer(&["client", &port]) else {
         return;

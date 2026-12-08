@@ -99,8 +99,9 @@ fn connect(
     app: &App,
     first: bool,
 ) -> (Connection<MemoryStore>, Connection<MemoryStore>) {
-    // The public entry point, with the times of the specification on B's side.
-    let listener = AxtNode::listen(b, "127.0.0.1:0", false, Some(app.handlers())).unwrap();
+    // A public entry point, with the times of the specification on B's side; the tests
+    // have only loopback, on which AxtNode::listen does not listen.
+    let listener = AxtNode::listen_same_phone(b, Some(app.handlers())).unwrap();
     let address = listener.local_addr().unwrap();
     let b_key = TestKey::named("node b").public;
     let to_b =
@@ -217,7 +218,7 @@ fn a_name() -> String {
 #[test]
 fn without_handlers_a_proposal_gets_proposals_not_taken_and_no_ack() {
     let (b, a) = owner_and_proposer();
-    let listener = AxtNode::listen(&b, "127.0.0.1:0", false, None).unwrap();
+    let listener = AxtNode::listen_same_phone(&b, None).unwrap();
     let address = listener.local_addr().unwrap();
     let b_key = TestKey::named("node b").public;
     let to_b =
@@ -426,12 +427,13 @@ fn the_owner_that_connects_takes_a_proposal_and_replies_in_the_same_connection()
     let listener = AxtNode::listen_with(&a, "127.0.0.1:0", false, FAST).unwrap();
     let address = listener.local_addr().unwrap();
     let a_key = TestKey::named("node a").public;
-    // B scanned A's code, which accepts A's key.
-    let to_a = AxtNode::connect(
+    // B scanned A's code, which accepts A's key; the times of the tests take loopback for
+    // the local network.
+    let to_a = AxtNode::connect_handling(
         &b,
         &code(a_key, address),
-        callbacks(&Got::default()),
-        Some(app.handlers()),
+        (callbacks(&Got::default()), Some(app.handlers())),
+        FAST,
     )
     .unwrap();
     let from_b = listener.accept(callbacks(&Got::default())).unwrap();

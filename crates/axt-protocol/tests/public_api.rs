@@ -197,20 +197,24 @@ fn two_apps_open_a_live_connection_through_the_public_api() {
     };
     let (client, server) = (node(1, "Client"), node(3, "Server"));
     let server_key = server.lock().unwrap().public_key();
-    let listener = AxtNode::listen(&server, "127.0.0.1:0", false, None).unwrap();
+    // Two apps in one process are two apps on the same phone: the server hands the client
+    // its same-phone text.
+    let listener = AxtNode::listen_same_phone(&server, None).unwrap();
     let address = listener.local_addr().unwrap();
     assert!(listener.join_code().is_none());
-    // The code the server shows, as the client scans it.
-    let code = axt_protocol::QrPayload {
-        signing_key: server_key,
-        encryption_key: None,
-        local: Some(axt_protocol::QrLocal {
-            addresses: vec![address.ip()],
-            port: address.port(),
-        }),
-        relay: None,
-        join: false,
-    };
+    let code = axt_protocol::QrPayload::parse(listener.same_phone_code().unwrap()).unwrap();
+    assert!(code.is_same_phone());
+    assert_eq!(code.signing_key, server_key);
+    assert_eq!(
+        code.local
+            .as_ref()
+            .map(|local| (local.addresses.clone(), local.port)),
+        Some((vec![address.ip()], address.port()))
+    );
+    assert!(
+        AxtNode::listen(&server, address.ip().to_string() + ":0", false, None)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidInput)
+    );
     let to_server = AxtNode::connect(&client, &code, callbacks(), None).unwrap();
     let to_client = listener.accept(callbacks()).unwrap();
     let next = |connection: &axt_protocol::Connection<AppStore>| {
@@ -226,6 +230,13 @@ fn two_apps_open_a_live_connection_through_the_public_api() {
     assert_eq!(app_name.as_deref(), Some("Client"));
     to_client.accept_key().unwrap();
     assert!(matches!(next(&to_client), ConnectionEvent::Ready));
+    // The key of a same-phone text is not confirmed in person: the client's user is asked
+    // too, by trust on first use.
+    let ConnectionEvent::KeyUnknown { key, app_name, .. } = next(&to_server) else {
+        panic!("the key of a same-phone text taken without asking");
+    };
+    assert_eq!((key, app_name.as_deref()), (server_key, Some("Server")));
+    to_server.accept_key().unwrap();
     assert!(matches!(next(&to_server), ConnectionEvent::Ready));
     to_server.close();
     assert!(matches!(next(&to_server), ConnectionEvent::Closed));
