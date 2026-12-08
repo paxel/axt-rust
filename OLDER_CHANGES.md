@@ -2,6 +2,14 @@
 
 The changes of earlier versions of `axt-protocol`.
 
+## [0.4.0] - 2026-12-08
+
+### Added
+- The example type Place of AXT 0.4.0 ships generated in `axt_protocol::examples` ([axtrs-37](https://github.com/paxel/axt-rust/issues/45)).
+
+### Changed
+- Conforms to AXT 0.4.0, which adds the relation kinds `axt.parent` and `axt.located_at`; `AXT_VERSION` is `"0.4.0"` ([axtrs-36](https://github.com/paxel/axt-rust/issues/44)).
+
 ## [0.3.0] - 2026-12-07
 
 ### Added
