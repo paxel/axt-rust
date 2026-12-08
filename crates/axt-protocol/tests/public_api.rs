@@ -230,6 +230,13 @@ fn two_apps_open_a_live_connection_through_the_public_api() {
     assert_eq!(app_name.as_deref(), Some("Client"));
     to_client.accept_key().unwrap();
     assert!(matches!(next(&to_client), ConnectionEvent::Ready));
+    // The key of a same-phone text is not confirmed in person: the client's user is asked
+    // too, by trust on first use.
+    let ConnectionEvent::KeyUnknown { key, app_name, .. } = next(&to_server) else {
+        panic!("the key of a same-phone text taken without asking");
+    };
+    assert_eq!((key, app_name.as_deref()), (server_key, Some("Server")));
+    to_server.accept_key().unwrap();
     assert!(matches!(next(&to_server), ConnectionEvent::Ready));
     to_server.close();
     assert!(matches!(next(&to_server), ConnectionEvent::Closed));

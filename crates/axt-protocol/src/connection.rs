@@ -456,6 +456,14 @@ impl<S: Store + Send + 'static> AxtNode<S> {
     /// key: it is accepted without asking the user. The connection's records go to
     /// `callbacks`.
     ///
+    /// A same-phone text ([`QrPayload::is_same_phone`]), handed over by another app on the
+    /// same phone, is not confirmed in person (`spec/transports.md`, section 3.4): the
+    /// connection tries the loopback addresses of `local` only, in their order, and no
+    /// other address of it; it still closes unless the other app's `HELLO` carries the
+    /// text's `signing_key`, but a key the app does not know yet is met by trust on first
+    /// use, through [`ConnectionEvent::KeyUnknown`], as a first contact (`spec/keys.md`,
+    /// section 3.2). A key the app knows connects without asking.
+    ///
     /// A join code makes the app join the set of the device that shows it
     /// (`spec/transports.md`, section 4.7): it sends its `DEVICE_JOIN`, and
     /// [`ConnectionEvent::Joined`] or [`ConnectionEvent::Rejected`] tells the answer;
@@ -477,7 +485,9 @@ impl<S: Store + Send + 'static> AxtNode<S> {
     ///
     /// # Errors
     ///
-    /// `InvalidInput` for a code without `local`; an error of the kind `Other` holding
+    /// `InvalidInput` for a code without `local`, and for a same-phone text with `join`,
+    /// without opening a connection: a device joins a set by a code scanned in person
+    /// only, which the app tells its user (`spec/transports.md`, section 3.4); an error of the kind `Other` holding
     /// `NOT_ACCEPTED` for a join code while the app is not joining, and while a
     /// `DEVICE_JOIN` of the app's key to another member than the code's is not completed;
     /// `DEVICE_REJECTED` once the app's key is removed from its set (see
@@ -510,6 +520,13 @@ impl<S: Store + Send + 'static> AxtNode<S> {
         callbacks: (Callbacks<S>, Option<ProposalHandlers<S>>),
         timing: Timing,
     ) -> io::Result<Connection<S>> {
+        let same_phone = code.is_same_phone() && !timing.lan_loopback;
+        if same_phone && code.join {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a device joins a set by a code scanned in person, not by a same-phone text",
+            ));
+        }
         let local = code.local.as_ref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -532,10 +549,12 @@ impl<S: Store + Send + 'static> AxtNode<S> {
             addresses: local
                 .addresses
                 .iter()
+                .filter(|ip| !same_phone || is_loopback(ip))
                 .map(|ip| SocketAddr::new(*ip, local.port))
                 .collect(),
             config: tls::client_config()?,
             expected: Some(code.signing_key),
+            scanned: !same_phone,
             join: code.join,
         };
         Ok(Connection::start(
@@ -562,6 +581,9 @@ enum Start {
         addresses: Vec<SocketAddr>,
         config: Arc<ClientConfig>,
         expected: Option<Key>,
+        /// Whether the code was scanned in person, which confirms `expected`; not for a
+        /// same-phone text.
+        scanned: bool,
         /// Whether it joins the set of the code's device.
         join: bool,
     },
@@ -977,7 +999,7 @@ struct Runner<S: Store> {
     /// `MANIFEST` came.
     replies_checked: bool,
     timing: Timing,
-    /// The `signing_key` of the code a client scanned.
+    /// The `signing_key` of the code a client scanned in person, which confirms it.
     expected: Option<Key>,
     /// Whether the user was asked about the other app's key.
     asked: bool,
@@ -1041,9 +1063,10 @@ impl<S: Store> Runner<S> {
                 addresses,
                 config,
                 expected,
+                scanned,
                 join,
             } => {
-                self.expected = expected;
+                self.expected = expected.filter(|_| scanned);
                 if let (true, Some(member)) = (join, expected) {
                     self.join = Some(Join::Device {
                         member,

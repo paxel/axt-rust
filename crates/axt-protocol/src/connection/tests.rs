@@ -1925,3 +1925,106 @@ fn listen_takes_no_loopback_address() {
     };
     assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
 }
+
+/// The times of two apps on the same phone: loopback is loopback, as on a phone.
+const SAME_PHONE: Timing = Timing {
+    lan_loopback: false,
+    ..FAST
+};
+
+#[test]
+fn a_same_phone_text_meets_an_unknown_key_by_trust_on_first_use() {
+    let (a, b) = nodes();
+    let listener = AxtNode::listen_same_phone_with(&b, SAME_PHONE).unwrap();
+    let text = crate::QrPayload::parse(listener.same_phone_code().unwrap()).unwrap();
+    let b_key = TestKey::named("node b").public;
+    let ready = |c: &Connection<MemoryStore>| {
+        wait_for(c, |e| matches!(e, ConnectionEvent::Ready).then_some(()));
+    };
+
+    // A does not know B's key: its user is asked, with B's app name and fingerprint.
+    let to_b = AxtNode::connect_with(&a, &text, callbacks(&Got::default()), SAME_PHONE).unwrap();
+    let from_a = listener.accept(callbacks(&Got::default())).unwrap();
+    let (key, fingerprint, name) = wait_for(&to_b, |e| match e {
+        ConnectionEvent::KeyUnknown {
+            key,
+            short_fingerprint,
+            app_name,
+        } => Some((*key, short_fingerprint.clone(), app_name.clone())),
+        ConnectionEvent::Ready => panic!("ready before the user accepted the key"),
+        _ => None,
+    });
+    assert_eq!(key, b_key);
+    assert_eq!(fingerprint, crate::signing::short_fingerprint(&b_key));
+    assert_eq!(name.as_deref(), Some("Receiver"));
+    to_b.accept_key().unwrap();
+    wait_for(&from_a, |e| {
+        matches!(e, ConnectionEvent::KeyUnknown { .. }).then_some(())
+    });
+    from_a.accept_key().unwrap();
+    ready(&to_b);
+    ready(&from_a);
+    to_b.close();
+    closed(&to_b);
+
+    // Next time A knows B's key, and connects with a new text without asking.
+    let listener = AxtNode::listen_same_phone_with(&b, SAME_PHONE).unwrap();
+    let text = crate::QrPayload::parse(listener.same_phone_code().unwrap()).unwrap();
+    let to_b = AxtNode::connect_with(&a, &text, callbacks(&Got::default()), SAME_PHONE).unwrap();
+    let _from_a = listener.accept(callbacks(&Got::default())).unwrap();
+    wait_for(&to_b, |e| match e {
+        ConnectionEvent::KeyUnknown { .. } => panic!("asked about a known key"),
+        ConnectionEvent::Ready => Some(()),
+        _ => None,
+    });
+}
+
+#[test]
+fn a_same_phone_text_is_connected_on_loopback_only() {
+    let (a, b) = nodes();
+    let listener = AxtNode::listen_same_phone_with(&b, SAME_PHONE).unwrap();
+    let mut text = crate::QrPayload::parse(listener.same_phone_code().unwrap()).unwrap();
+    // An address of the documentation range first, which the client must not try: with
+    // an open wait of a second, the connection would not open within it if it did.
+    let local = text.local.as_mut().unwrap();
+    local
+        .addresses
+        .insert(0, std::net::Ipv4Addr::new(192, 0, 2, 1).into());
+    assert!(text.is_same_phone());
+    let timing = Timing {
+        open: Duration::from_secs(1),
+        ..SAME_PHONE
+    };
+    let started = std::time::Instant::now();
+    let to_b = AxtNode::connect_with(&a, &text, callbacks(&Got::default()), timing).unwrap();
+    let _from_a = listener.accept(callbacks(&Got::default())).unwrap();
+    wait_for(&to_b, |e| {
+        matches!(e, ConnectionEvent::Opened { .. }).then_some(())
+    });
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    // A text that names another key than the server's HELLO is closed.
+    text.signing_key = TestKey::named("node c").public;
+    let to_b = AxtNode::connect_with(&a, &text, callbacks(&Got::default()), SAME_PHONE).unwrap();
+    let _from_a = listener.accept(callbacks(&Got::default())).unwrap();
+    closed(&to_b);
+}
+
+#[test]
+fn a_same_phone_join_text_connects_nowhere() {
+    let (a, b) = nodes();
+    let listener = AxtNode::listen_same_phone_with(&b, SAME_PHONE).unwrap();
+    let mut text = crate::QrPayload::parse(listener.same_phone_code().unwrap()).unwrap();
+    text.join = true;
+    let Err(e) = AxtNode::connect(&a, &text, callbacks(&Got::default()), None) else {
+        panic!("a same-phone join text connected");
+    };
+    assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    assert!(e.to_string().contains("scanned in person"), "{e}");
+    // Nothing reached the listener.
+    listener.tcp.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.tcp.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
