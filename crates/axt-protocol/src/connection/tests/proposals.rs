@@ -427,12 +427,13 @@ fn the_owner_that_connects_takes_a_proposal_and_replies_in_the_same_connection()
     let listener = AxtNode::listen_with(&a, "127.0.0.1:0", false, FAST).unwrap();
     let address = listener.local_addr().unwrap();
     let a_key = TestKey::named("node a").public;
-    // B scanned A's code, which accepts A's key.
-    let to_a = AxtNode::connect(
+    // B scanned A's code, which accepts A's key; the times of the tests take loopback for
+    // the local network.
+    let to_a = AxtNode::connect_handling(
         &b,
         &code(a_key, address),
-        callbacks(&Got::default()),
-        Some(app.handlers()),
+        (callbacks(&Got::default()), Some(app.handlers())),
+        FAST,
     )
     .unwrap();
     let from_b = listener.accept(callbacks(&Got::default())).unwrap();
