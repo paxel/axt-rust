@@ -135,6 +135,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_limits_are_those_of_the_version_the_library_conforms_to() {
+        let json: serde_json::Value =
+            serde_json::from_str(include_str!("../schemas/limits.json")).unwrap();
+        assert_eq!(json["specification"], crate::AXT_VERSION);
+    }
+
+    #[test]
     fn the_limits_are_those_published() {
         let json: serde_json::Value =
             serde_json::from_str(include_str!("../schemas/limits.json")).unwrap();

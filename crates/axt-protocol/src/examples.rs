@@ -8,6 +8,7 @@
 // - types/axt/example/v1/Note.1.json
 // - types/axt/example/v1/Person.1.json
 // - types/axt/example/v1/Pet.1.json
+// - types/axt/example/v1/Place.1.json
 // - types/axt/example/v1/Task.1.json
 
 use std::collections::BTreeMap;
@@ -1639,6 +1640,321 @@ impl TryFrom<Value> for PetSex {
     fn try_from(value: Value) -> Result<Self, Error> {
         Self::from_symbol(&symbol(value, "axt.example.v1.PetSex")?)
             .ok_or_else(|| invalid("axt.example.v1.PetSex", "none of its symbols"))
+    }
+}
+
+/// A place: a home, a practice, a shop or any other site with a name, an address and ways to reach it, to which records are linked by relations.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Place {
+    /// The name of the place, as the user wrote it, such as Tierarztpraxis am Park or Foster home Weber. Empty when not given.
+    pub name: String,
+    /// The place's postal address; null when it has none.
+    pub address: Option<PlaceAddress>,
+    /// The place's phone numbers, in the user's order. Empty when there are none.
+    pub phones: Vec<PlacePhone>,
+    /// The place's email addresses, in the user's order. Empty when there are none.
+    pub emails: Vec<PlaceEmail>,
+    /// The place's website, as an http or https URL. Empty when it has none.
+    pub website: String,
+    /// Where the place is on the earth, as latitude and longitude in degrees of WGS 84; null when not known. When geo holds a point of WGS 84, position holds its latitude and longitude.
+    pub position: Option<PlacePosition>,
+    /// Where the place is, as a geo URI of RFC 5870, such as geo:52.5163,13.3777; it may give an altitude, an uncertainty and another reference system than WGS 84. Empty when not given. A sender whose geo URI is a point of WGS 84 also gives its latitude and longitude in position, and a receiver that understands geo URIs prefers this field.
+    pub geo: String,
+    /// Free notes on the place, as plain text; lines are separated by LF. Empty when there are none.
+    pub notes: String,
+    /// The relations of the record to other records and to things outside AXT (spec/types.md, section 8), in the order the user gave them. Empty when it has none.
+    pub relations: Vec<AxtRelation>,
+    /// The extensions of the record: records of the apps' own types that add fields of their own to it (spec/fields.md, section 12), at most one of each type. Empty when it has none.
+    pub extensions: Vec<AxtExtension>,
+}
+
+impl Place {
+    /// The description of the type in its JSON form (`spec/fields.md`, section
+    /// 10.3), from which its schema is derived.
+    pub const DESCRIPTION: &'static str = r#"{"name":"place","doc":"A place: a home, a practice, a shop or any other site with a name, an address and ways to reach it, to which records are linked by relations.","texts":{"label":"Place","label_translations":{"de":"Ort"},"help":"A home, a practice or any other place with an address.","help_translations":{"de":"Ein Zuhause, eine Praxis oder ein anderer Ort mit Anschrift."},"emoji":"🏡"},"required":false,"order":null,"group":"","sensitive":false,"advanced":false,"kind":{"axt.ObjectField":{"name":"axt.example.v1.Place","fields":[{"name":"name","doc":"The name of the place, as the user wrote it, such as Tierarztpraxis am Park or Foster home Weber. Empty when not given.","texts":{"label":"Name","label_translations":{"de":"Name"},"help":"What the place is called.","help_translations":{"de":"Wie der Ort heißt."},"emoji":"🏷️"},"required":false,"order":null,"group":"","sensitive":false,"advanced":false,"kind":{"axt.StringField":{"default":"","min_length":null,"max_length":null,"pattern":null,"multiline":false,"preferred_length":null,"placeholder":"","example":""}}},{"name":"address","doc":"The place's postal address; null when it has none.","texts":{"label":"Address","label_translations":{"de":"Anschrift"},"help":"Where the place is, as a postal address.","help_translations":{"de":"Wo der Ort ist, als Anschrift."},"emoji":"📮"},"required":false,"order":null,"group":"","sensitive":false,"advanced":false,"kind":{"axt.ObjectField":{"name":"PlaceAddress","fields":[{"name":"street","doc":"The street and house number, and further lines such as a flat or a c/o, separated by LF. Empty when not given.","texts":{"label":"Street","label_translations":{"de":"Straße"},"help":"The street and house number, and further lines such as a flat or a c/o.","help_translations":{"de":"Straße und Hausnummer, dazu weitere Zeilen wie eine Wohnung oder ein c/o."},"emoji":"🛣️"},"required":false,"order":null,"group":"","sensitive":false,"advanced":false,"kind":{"axt.StringField":{"default":"","min_length":null,"max_length":null,"pattern":null,"multiline":true,"preferred_length":null,"placeholder":"","example":""}}},{"name":"postal_code","doc":"The postal code, such as 10115. Empty when not given.","texts":{"label":"Postal code","label_translations":{"de":"Postleitzahl"},"help":"The postal code, such as 10115.","help_translations":{"de":"Die Postleitzahl, etwa 10115."},"emoji":"🔢"},"required":false,"order":null,"group":"","sensitive":false,"advanced":false,"kind":{"axt.StringField":{"default":"","min_length":null,"max_length":null,"pattern":null,"multiline":false,"preferred_length":10,"placeholder":"","example":""}}},{"name":"locality","doc":"The city, town or village. Empty when not given.","texts":{"label":"City","label_translations":{"de":"Ort"},"help":"The city, town or village.","help_translations":{"de":"Die Stadt, die Gemeinde oder das Dorf."},"emoji":"🏙️"},"required":false,"order":null,"group":"","sensitive":false,"advanced":false,"kind":{"axt.StringField":{"default":"","min_length":null,"max_length":null,"pattern":null,"multiline":false,"preferred_length":null,"placeholder":"","example":""}}},{"name":"region","doc":"The state, province or county, where an address names one. Empty when not given.","texts":{"label":"Region","label_translations":{"de":"Region"},"help":"The state, province or county, where the address names one.","help_translations":{"de":"Das Bundesland, die Provinz oder der Bezirk, wo die Anschrift eines nennt."},"emoji":"🗺️"},"required":false,"order":null,"group":"","sensitive":false,"advanced":true,"kind":{"axt.StringField":{"default":"","min_length":null,"max_length":null,"pattern":null,"multiline":false,"preferred_length":null,"placeholder":"","example":""}}},{"name":"country","doc":"The country, as an upper-case code of ISO 3166-1 alpha-2, such as DE. Empty when not given.","texts":{"label":"Country","label_translations":{"de":"Land"},"help":"The country as a code of two letters, such as DE.","help_translations":{"de":"Das Land als Code aus zwei Buchstaben, etwa DE."},"emoji":"🌍"},"required":false,"order":null,"group":"","sensitive":false,"advanced":false,"kind":{"axt.CountryField":{"default":"","min_length":null,"max_length":null,"preferred_length":2,"placeholder":"DE","example":""}}}],"groups":[],"version":null,"title":""}}},{"name":"phones","doc":"The place's phone numbers, in the user's order. Empty when there are none.","texts":{"label":"Phone numbers","label_translations":{"de":"Telefonnummern"},"help":"The place's phone numbers.","help_translations":{"de":"Die Telefonnummern des Ortes."},"emoji":"📞"},"required":false,"order":null,"group":"","sensitive":false,"advanced":false,"kind":{"axt.ListField":{"items":{"name":"phones","doc":"A phone number of a place.","texts":{"label":"Phone number","label_translations":{"de":"Telefonnummer"},"help":"A phone number and what it is for.","help_translations":{"de":"Eine Telefonnummer und wofür sie ist."},"emoji":"☎️"},"required":true,"order":null,"group":"","sensitive":false,"advanced":false,"kind":{"axt.ObjectField":{"name":"PlacePhone","fields":[{"name":"label","doc":"What it is for, as the user wrote it, such as home, work or mobile. Empty when not given.","texts":{"label":"Label","label_translations":{"de":"Bezeichnung"},"help":"What the number is for, such as home, work or mobile.","help_translations":{"de":"Wofür die Nummer ist, etwa privat, Arbeit oder mobil."},"emoji":"🏷️"},"required":false,"order":null,"group":"","sensitive":false,"advanced":false,"kind":{"axt.StringField":{"default":"","min_length":null,"max_length":null,"pattern":null,"multiline":false,"preferred_length":null,"placeholder":"","example":""}}},{"name":"number","doc":"The phone number in the international format of ITU-T E.164: a + and 2 to 15 digits, without spaces, such as +49301234567. Empty when not given.","texts":{"label":"Number","label_translations":{"de":"Nummer"},"help":"In international form, with + and the country code, without spaces.","help_translations":{"de":"In internationaler Form, mit + und Ländervorwahl, ohne Leerzeichen."},"emoji":"📱"},"required":false,"order":null,"group":"","sensitive":false,"advanced":false,"kind":{"axt.PhoneField":{"default":"","min_length":null,"max_length":null,"preferred_length":16,"placeholder":"+49301234567","example":"+49301234567"}}}],"groups":[],"version":null,"title":""}}}}}},{"name":"emails","doc":"The place's email addresses, in the user's order. Empty when there are none.","texts":{"label":"Email addresses","label_translations":{"de":"E-Mail-Adressen"},"help":"The place's email addresses.","help_translations":{"de":"Die E-Mail-Adressen des Ortes."},"emoji":"📧"},"required":false,"order":null,"group":"","sensitive":false,"advanced":false,"kind":{"axt.ListField":{"items":{"name":"emails","doc":"An email address of a place.","texts":{"label":"Email address","label_translations":{"de":"E-Mail-Adresse"},"help":"An email address and what it is for.","help_translations":{"de":"Eine E-Mail-Adresse und wofür sie ist."},"emoji":"✉️"},"required":true,"order":null,"group":"","sensitive":false,"advanced":false,"kind":{"axt.ObjectField":{"name":"PlaceEmail","fields":[{"name":"label","doc":"What it is for, as the user wrote it, such as home or work. Empty when not given.","texts":{"label":"Label","label_translations":{"de":"Bezeichnung"},"help":"What the address is for, such as home or work.","help_translations":{"de":"Wofür die Adresse ist, etwa privat oder Arbeit."},"emoji":"🏷️"},"required":false,"order":null,"group":"","sensitive":false,"advanced":false,"kind":{"axt.StringField":{"default":"","min_length":null,"max_length":null,"pattern":null,"multiline":false,"preferred_length":null,"placeholder":"","example":""}}},{"name":"address","doc":"The email address, such as anna@example.org. Empty when not given.","texts":{"label":"Address","label_translations":{"de":"Adresse"},"help":"The email address, such as anna@example.org.","help_translations":{"de":"Die E-Mail-Adresse, etwa anna@example.org."},"emoji":"📨"},"required":false,"order":null,"group":"","sensitive":false,"advanced":false,"kind":{"axt.EmailField":{"default":"","min_length":null,"max_length":null,"preferred_length":null,"placeholder":"anna@example.org","example":""}}}],"groups":[],"version":null,"title":""}}}}}},{"name":"website","doc":"The place's website, as an http or https URL. Empty when it has none.","texts":{"label":"Website","label_translations":{"de":"Website"},"help":"The place's web page.","help_translations":{"de":"Die Webseite des Ortes."},"emoji":"🌐"},"required":false,"order":null,"group":"","sensitive":false,"advanced":false,"kind":{"axt.UrlField":{"default":"","min_length":null,"max_length":null,"preferred_length":null,"placeholder":"","example":""}}},{"name":"position","doc":"Where the place is on the earth, as latitude and longitude in degrees of WGS 84; null when not known. When geo holds a point of WGS 84, position holds its latitude and longitude.","texts":{"label":"Position","label_translations":{"de":"Position"},"help":"Where the place is on a map.","help_translations":{"de":"Wo der Ort auf einer Karte liegt."},"emoji":"📍"},"required":false,"order":null,"group":"","sensitive":false,"advanced":true,"kind":{"axt.ObjectField":{"name":"PlacePosition","fields":[{"name":"latitude","doc":"The latitude in degrees of WGS 84, positive to the north, from -90 to 90.","texts":{"label":"Latitude","label_translations":{"de":"Breite"},"help":"Degrees north of the equator; negative to the south.","help_translations":{"de":"Grad nördlich des Äquators; südlich negativ."},"emoji":"↕️"},"required":true,"order":null,"group":"","sensitive":false,"advanced":false,"kind":{"axt.DoubleField":{"default":null,"min":-90.0,"max":90.0,"unit":"deg","placeholder":"","example":""}}},{"name":"longitude","doc":"The longitude in degrees of WGS 84, positive to the east of Greenwich, from -180 to 180.","texts":{"label":"Longitude","label_translations":{"de":"Länge"},"help":"Degrees east of Greenwich; negative to the west.","help_translations":{"de":"Grad östlich von Greenwich; westlich negativ."},"emoji":"↔️"},"required":true,"order":null,"group":"","sensitive":false,"advanced":false,"kind":{"axt.DoubleField":{"default":null,"min":-180.0,"max":180.0,"unit":"deg","placeholder":"","example":""}}}],"groups":[],"version":null,"title":""}}},{"name":"geo","doc":"Where the place is, as a geo URI of RFC 5870, such as geo:52.5163,13.3777; it may give an altitude, an uncertainty and another reference system than WGS 84. Empty when not given. A sender whose geo URI is a point of WGS 84 also gives its latitude and longitude in position, and a receiver that understands geo URIs prefers this field.","texts":{"label":"Geo URI","label_translations":{"de":"Geo-URI"},"help":"The position as a geo: URI, which a map app opens.","help_translations":{"de":"Die Position als geo:-URI, die eine Karten-App öffnet."},"emoji":"🗺️"},"required":false,"order":null,"group":"","sensitive":false,"advanced":true,"kind":{"axt.UriField":{"default":"","min_length":null,"max_length":null,"preferred_length":null,"placeholder":"geo:52.5163,13.3777","example":""}}},{"name":"notes","doc":"Free notes on the place, as plain text; lines are separated by LF. Empty when there are none.","texts":{"label":"Notes","label_translations":{"de":"Notizen"},"help":"Anything else about the place.","help_translations":{"de":"Alles Weitere zum Ort."},"emoji":"📝"},"required":false,"order":null,"group":"","sensitive":false,"advanced":false,"kind":{"axt.StringField":{"default":"","min_length":null,"max_length":null,"pattern":null,"multiline":true,"preferred_length":null,"placeholder":"","example":""}}},{"name":"relations","doc":"The relations of the record to other records and to things outside AXT (spec/types.md, section 8), in the order the user gave them. Empty when it has none.","texts":{"label":"Relations","label_translations":{"de":"Verknüpfungen"},"help":"Entries and other things this one is linked to, such as the pets that live here.","help_translations":{"de":"Einträge und anderes, mit denen dieser verknüpft ist, etwa die Tiere, die hier leben."},"emoji":"🔗"},"required":false,"order":null,"group":"","sensitive":false,"advanced":false,"kind":{"axt.RelationField":{}}},{"name":"extensions","doc":"The extensions of the record: records of the apps' own types that add fields of their own to it (spec/fields.md, section 12), at most one of each type. Empty when it has none.","texts":{"label":"Extensions","label_translations":{"de":"Erweiterungen"},"help":"Further fields that apps add to this entry.","help_translations":{"de":"Weitere Felder, die Apps diesem Eintrag hinzufügen."},"emoji":"🧩"},"required":false,"order":null,"group":"","sensitive":false,"advanced":true,"kind":{"axt.ExtensionField":{}}}],"groups":[],"version":1,"title":"name"}}}"#;
+
+    /// The type's description, read from [`Self::DESCRIPTION`].
+    ///
+    /// # Errors
+    ///
+    /// `DESCRIPTION_INVALID` for a description that is not valid, which a generated
+    /// one is.
+    pub fn description() -> Result<TypeDescription, Error> {
+        TypeDescription::from_json_text(Self::DESCRIPTION)
+    }
+}
+
+impl From<Place> for Value {
+    fn from(value: Place) -> Self {
+        Value::Record(vec![
+            ("name".into(), Value::String(value.name)),
+            (
+                "address".into(),
+                value.address.map_or(Value::Null, Value::from),
+            ),
+            (
+                "phones".into(),
+                Value::Array(value.phones.into_iter().map(Value::from).collect()),
+            ),
+            (
+                "emails".into(),
+                Value::Array(value.emails.into_iter().map(Value::from).collect()),
+            ),
+            ("website".into(), Value::String(value.website)),
+            (
+                "position".into(),
+                value.position.map_or(Value::Null, Value::from),
+            ),
+            ("geo".into(), Value::String(value.geo)),
+            ("notes".into(), Value::String(value.notes)),
+            (
+                "relations".into(),
+                Value::Array(value.relations.into_iter().map(Value::from).collect()),
+            ),
+            (
+                "extensions".into(),
+                Value::Array(value.extensions.into_iter().map(Value::from).collect()),
+            ),
+        ])
+    }
+}
+
+impl TryFrom<Value> for Place {
+    type Error = Error;
+
+    fn try_from(value: Value) -> Result<Self, Error> {
+        let mut fields = record(value, "axt.example.v1.Place")?;
+        Ok(Self {
+            name: string(
+                field(&mut fields, "name", "axt.example.v1.Place.name")?,
+                "axt.example.v1.Place.name",
+            )?,
+            address: option(
+                field(&mut fields, "address", "axt.example.v1.Place.address")?,
+                PlaceAddress::try_from,
+            )?,
+            phones: array(
+                field(&mut fields, "phones", "axt.example.v1.Place.phones")?,
+                "axt.example.v1.Place.phones",
+                PlacePhone::try_from,
+            )?,
+            emails: array(
+                field(&mut fields, "emails", "axt.example.v1.Place.emails")?,
+                "axt.example.v1.Place.emails",
+                PlaceEmail::try_from,
+            )?,
+            website: string(
+                field(&mut fields, "website", "axt.example.v1.Place.website")?,
+                "axt.example.v1.Place.website",
+            )?,
+            position: option(
+                field(&mut fields, "position", "axt.example.v1.Place.position")?,
+                PlacePosition::try_from,
+            )?,
+            geo: string(
+                field(&mut fields, "geo", "axt.example.v1.Place.geo")?,
+                "axt.example.v1.Place.geo",
+            )?,
+            notes: string(
+                field(&mut fields, "notes", "axt.example.v1.Place.notes")?,
+                "axt.example.v1.Place.notes",
+            )?,
+            relations: array(
+                field(&mut fields, "relations", "axt.example.v1.Place.relations")?,
+                "axt.example.v1.Place.relations",
+                AxtRelation::try_from,
+            )?,
+            extensions: array(
+                field(&mut fields, "extensions", "axt.example.v1.Place.extensions")?,
+                "axt.example.v1.Place.extensions",
+                AxtExtension::try_from,
+            )?,
+        })
+    }
+}
+
+/// The place's postal address; null when it has none.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PlaceAddress {
+    /// The street and house number, and further lines such as a flat or a c/o, separated by LF. Empty when not given.
+    pub street: String,
+    /// The postal code, such as 10115. Empty when not given.
+    pub postal_code: String,
+    /// The city, town or village. Empty when not given.
+    pub locality: String,
+    /// The state, province or county, where an address names one. Empty when not given.
+    pub region: String,
+    /// The country, as an upper-case code of ISO 3166-1 alpha-2, such as DE. Empty when not given.
+    pub country: String,
+}
+
+impl From<PlaceAddress> for Value {
+    fn from(value: PlaceAddress) -> Self {
+        Value::Record(vec![
+            ("street".into(), Value::String(value.street)),
+            ("postal_code".into(), Value::String(value.postal_code)),
+            ("locality".into(), Value::String(value.locality)),
+            ("region".into(), Value::String(value.region)),
+            ("country".into(), Value::String(value.country)),
+        ])
+    }
+}
+
+impl TryFrom<Value> for PlaceAddress {
+    type Error = Error;
+
+    fn try_from(value: Value) -> Result<Self, Error> {
+        let mut fields = record(value, "axt.example.v1.PlaceAddress")?;
+        Ok(Self {
+            street: string(
+                field(&mut fields, "street", "axt.example.v1.PlaceAddress.street")?,
+                "axt.example.v1.PlaceAddress.street",
+            )?,
+            postal_code: string(
+                field(
+                    &mut fields,
+                    "postal_code",
+                    "axt.example.v1.PlaceAddress.postal_code",
+                )?,
+                "axt.example.v1.PlaceAddress.postal_code",
+            )?,
+            locality: string(
+                field(
+                    &mut fields,
+                    "locality",
+                    "axt.example.v1.PlaceAddress.locality",
+                )?,
+                "axt.example.v1.PlaceAddress.locality",
+            )?,
+            region: string(
+                field(&mut fields, "region", "axt.example.v1.PlaceAddress.region")?,
+                "axt.example.v1.PlaceAddress.region",
+            )?,
+            country: string(
+                field(
+                    &mut fields,
+                    "country",
+                    "axt.example.v1.PlaceAddress.country",
+                )?,
+                "axt.example.v1.PlaceAddress.country",
+            )?,
+        })
+    }
+}
+
+/// A phone number of a place.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PlacePhone {
+    /// What it is for, as the user wrote it, such as home, work or mobile. Empty when not given.
+    pub label: String,
+    /// The phone number in the international format of ITU-T E.164: a + and 2 to 15 digits, without spaces, such as +49301234567. Empty when not given.
+    pub number: String,
+}
+
+impl From<PlacePhone> for Value {
+    fn from(value: PlacePhone) -> Self {
+        Value::Record(vec![
+            ("label".into(), Value::String(value.label)),
+            ("number".into(), Value::String(value.number)),
+        ])
+    }
+}
+
+impl TryFrom<Value> for PlacePhone {
+    type Error = Error;
+
+    fn try_from(value: Value) -> Result<Self, Error> {
+        let mut fields = record(value, "axt.example.v1.PlacePhone")?;
+        Ok(Self {
+            label: string(
+                field(&mut fields, "label", "axt.example.v1.PlacePhone.label")?,
+                "axt.example.v1.PlacePhone.label",
+            )?,
+            number: string(
+                field(&mut fields, "number", "axt.example.v1.PlacePhone.number")?,
+                "axt.example.v1.PlacePhone.number",
+            )?,
+        })
+    }
+}
+
+/// An email address of a place.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PlaceEmail {
+    /// What it is for, as the user wrote it, such as home or work. Empty when not given.
+    pub label: String,
+    /// The email address, such as anna@example.org. Empty when not given.
+    pub address: String,
+}
+
+impl From<PlaceEmail> for Value {
+    fn from(value: PlaceEmail) -> Self {
+        Value::Record(vec![
+            ("label".into(), Value::String(value.label)),
+            ("address".into(), Value::String(value.address)),
+        ])
+    }
+}
+
+impl TryFrom<Value> for PlaceEmail {
+    type Error = Error;
+
+    fn try_from(value: Value) -> Result<Self, Error> {
+        let mut fields = record(value, "axt.example.v1.PlaceEmail")?;
+        Ok(Self {
+            label: string(
+                field(&mut fields, "label", "axt.example.v1.PlaceEmail.label")?,
+                "axt.example.v1.PlaceEmail.label",
+            )?,
+            address: string(
+                field(&mut fields, "address", "axt.example.v1.PlaceEmail.address")?,
+                "axt.example.v1.PlaceEmail.address",
+            )?,
+        })
+    }
+}
+
+/// Where the place is on the earth, as latitude and longitude in degrees of WGS 84; null when not known. When geo holds a point of WGS 84, position holds its latitude and longitude.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacePosition {
+    /// The latitude in degrees of WGS 84, positive to the north, from -90 to 90.
+    pub latitude: f64,
+    /// The longitude in degrees of WGS 84, positive to the east of Greenwich, from -180 to 180.
+    pub longitude: f64,
+}
+
+impl From<PlacePosition> for Value {
+    fn from(value: PlacePosition) -> Self {
+        Value::Record(vec![
+            ("latitude".into(), Value::Double(value.latitude)),
+            ("longitude".into(), Value::Double(value.longitude)),
+        ])
+    }
+}
+
+impl TryFrom<Value> for PlacePosition {
+    type Error = Error;
+
+    fn try_from(value: Value) -> Result<Self, Error> {
+        let mut fields = record(value, "axt.example.v1.PlacePosition")?;
+        Ok(Self {
+            latitude: double(
+                field(
+                    &mut fields,
+                    "latitude",
+                    "axt.example.v1.PlacePosition.latitude",
+                )?,
+                "axt.example.v1.PlacePosition.latitude",
+            )?,
+            longitude: double(
+                field(
+                    &mut fields,
+                    "longitude",
+                    "axt.example.v1.PlacePosition.longitude",
+                )?,
+                "axt.example.v1.PlacePosition.longitude",
+            )?,
+        })
     }
 }
 
