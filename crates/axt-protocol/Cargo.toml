@@ -1,6 +1,6 @@
 [package]
 name = "axt-protocol"
-description = "The Rust library of AXT (Avro eXchange Transfer), the open standard for small apps to exchange typed records. Conforms to AXT 0.2.0."
+description = "The Rust library of AXT (Avro eXchange Transfer), the open standard for small apps to exchange typed records. Conforms to AXT 0.4.0."
 readme = "../../README.md"
 keywords = ["avro", "sync", "interoperability"]
 categories = ["encoding", "network-programming"]

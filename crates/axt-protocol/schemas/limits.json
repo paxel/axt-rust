@@ -1,6 +1,6 @@
 {
  "format": 1,
- "specification": "0.2.0",
+ "specification": "0.4.0",
  "description": "The limits of AXT: every bound on a size, a count, a length, a depth or a time that the specification sets, by name. The documents of spec/ name the limits that apply; the numbers are here. Sizes are in bytes, lengths of text in bytes of UTF-8 unless the unit says otherwise, and times in seconds. CC0 1.0.",
  "limits": {
   "envelope.message": {

@@ -73,4 +73,4 @@ pub use type_description::TypeDescription;
 pub use value::Value;
 
 /// The version of the AXT specification this library conforms to.
-pub const AXT_VERSION: &str = "0.2.0";
+pub const AXT_VERSION: &str = "0.4.0";
