@@ -1,20 +1,23 @@
 name: CodeQL
 
-# CodeQL on every push, pull request and weekly, from paxel/gates; the workflows are always
-# analysed.
+# CodeQL on every pull request, from paxel/gates. languages lists what CodeQL can analyse here
+# (rust, python, javascript-typescript, java-kotlin, go); the workflows are always analysed.
+# CodeQL has no Dart: a Dart repository keeps '[]'.
+# Code reaches summer only through a pull request, whose run the release gate judges, so summer
+# gets no run per merge; it is analysed weekly (new queries find things in unchanged code) and
+# on demand.
 on:
-  push:
-    branches: [summer]
   pull_request:
   schedule:
     - cron: "47 4 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   codeql:
-    uses: paxel/gates/.github/workflows/codeql.yml@dbf6f6086174ef97fe465d3ffee31bf3985f5b81 # v1.4.1
+    uses: paxel/gates/.github/workflows/codeql.yml@88697f427610f1c7c74d8842666aec8960d4f3fe # gates#108, before v1.8.0
     permissions:
       contents: read
       security-events: write
