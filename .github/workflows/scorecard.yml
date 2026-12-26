@@ -3,12 +3,11 @@
 # code scanning, where the release gate and the weekly Security run count them like
 # CodeQL's: each one fails until it is fixed or accepted in code-scanning-ignores.toml.
 # The action requires: no top-level env or defaults, and only approved actions in this job.
+# It runs weekly and on demand only: the score changes with a setting or a workflow, and
+# branch_protection_rule fires for classic branch protection, which the rulesets replace.
 name: Scorecard
 
 on:
-  push:
-    branches: [summer]
-  branch_protection_rule:
   schedule:
     - cron: "11 6 * * 1"
   workflow_dispatch:
