@@ -18,10 +18,10 @@ permissions:
 
 jobs:
   vulns:
-    uses: paxel/gates/.github/workflows/vulns.yml@88697f427610f1c7c74d8842666aec8960d4f3fe # gates#108, before v1.8.0
+    uses: paxel/gates/.github/workflows/vulns.yml@88697f427610f1c7c74d8842666aec8960d4f3fe # v1.8.0
 
   rust:
-    uses: paxel/gates/.github/workflows/rust.yml@88697f427610f1c7c74d8842666aec8960d4f3fe # gates#108, before v1.8.0
+    uses: paxel/gates/.github/workflows/rust.yml@88697f427610f1c7c74d8842666aec8960d4f3fe # v1.8.0
     with:
       also-on: '["windows-latest","macos-latest"]'
       # The library only: the generator's and the adapter's mains are no library code.
@@ -44,7 +44,7 @@ jobs:
 
   sonar:
     needs: [rust]
-    uses: paxel/gates/.github/workflows/sonar.yml@88697f427610f1c7c74d8842666aec8960d4f3fe # gates#108, before v1.8.0
+    uses: paxel/gates/.github/workflows/sonar.yml@88697f427610f1c7c74d8842666aec8960d4f3fe # v1.8.0
     permissions:
       contents: read
       id-token: write
